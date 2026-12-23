@@ -1,6 +1,8 @@
 import type { RelFile } from './files'
 
-export const ARCHIVE_EXTENSIONS = ['.zip', '.jar', '.war', '.ear', '.tar', '.tar.gz', '.tgz']
+export const ARCHIVE_EXTENSIONS = ['.zip', '.jar', '.war', '.ear', '.tar', '.tar.gz', '.tgz', '.gz', '.deb']
+
+export interface ReadOptions { nested?: boolean; maxDepth?: number }
 
 export function isArchiveName(name: string): boolean {
   const lower = name.toLowerCase()
@@ -9,7 +11,7 @@ export function isArchiveName(name: string): boolean {
 
 export interface ArchiveLimits { maxEntries: number; maxTotalBytes: number; maxFileBytes: number }
 
-export const DEFAULT_LIMITS: ArchiveLimits = { maxEntries: 20000, maxTotalBytes: 512 * 1024 * 1024, maxFileBytes: 64 * 1024 * 1024 }
+export const DEFAULT_LIMITS: ArchiveLimits = { maxEntries: 100000, maxTotalBytes: 512 * 1024 * 1024, maxFileBytes: 64 * 1024 * 1024 }
 
 export interface ArchiveResult {
   files: RelFile[]
@@ -19,6 +21,27 @@ export interface ArchiveResult {
 }
 
 export class ArchiveError extends Error {}
+
+/** Running totals shared by one readArchive call, across the outer and every nested archive. */
+interface Budget { entries: number; bytes: number }
+
+function readSafeU64(view: DataView, offset: number): number {
+  const value = view.getBigUint64(offset, true)
+  if (value > BigInt(Number.MAX_SAFE_INTEGER)) throw new ArchiveError('Archive is too large to open safely')
+  return Number(value)
+}
+
+/** Bytes still allowed in this readArchive call (the cap for any one decompression). */
+function remaining(limits: ArchiveLimits, budget: Budget): number {
+  const left = limits.maxTotalBytes - budget.bytes
+  if (left < 0) throw new ArchiveError('Archive is too large to open safely')
+  return left
+}
+
+function budgetEntry(budget: Budget, limits: ArchiveLimits): void {
+  budget.entries++
+  if (budget.entries > limits.maxEntries) throw new ArchiveError('Archive has too many entries')
+}
 
 export function safeArchivePath(raw: string): string | null {
   if (raw.includes('\0')) return null
@@ -38,9 +61,13 @@ export function safeArchivePath(raw: string): string | null {
  * Strip it when every file shares it, so two releases line up path by path, the same way a
  * picked or dropped folder is treated as the root. Skipped entries keep their raw archive path.
  */
+/** Top folders that are part of a format's layout (Java archives), never a version wrapper. */
+const KEEP_TOP_FOLDERS = new Set(['META-INF', 'WEB-INF'])
+
 export function stripCommonRoot(result: ArchiveResult): ArchiveResult {
   const first = result.files[0]?.path.split('/')[0]
-  if (!first || !result.files.every((f) => f.path.startsWith(`${first}/`))) return result
+  if (!first || KEEP_TOP_FOLDERS.has(first.toUpperCase())) return result
+  if (!result.files.every((f) => f.path.startsWith(`${first}/`))) return result
   const cut = first.length + 1
   return {
     ...result,
@@ -57,6 +84,16 @@ function addFile(out: ArchiveResult, seen: Set<string>, bytes: Uint8Array, path:
   }
   seen.add(path)
   out.files.push(toFile(bytes, path))
+}
+
+/** Like addFile, for an already extracted File (no copy). */
+function addRelFile(out: ArchiveResult, seen: Set<string>, file: File, path: string): void {
+  if (seen.has(path)) {
+    out.skipped.push({ path, reason: 'duplicate path' })
+    return
+  }
+  seen.add(path)
+  out.files.push({ file, path })
 }
 
 function toFile(bytes: Uint8Array, path: string): RelFile {
@@ -92,7 +129,7 @@ async function decompress(data: Uint8Array, format: 'deflate-raw' | 'gzip', limi
   }
 }
 
-async function readZip(bytes: Uint8Array, limits: ArchiveLimits): Promise<ArchiveResult> {
+async function readZip(bytes: Uint8Array, limits: ArchiveLimits, budget: Budget): Promise<ArchiveResult> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const searchStart = Math.max(0, bytes.length - 65557)
   let eocd = -1
@@ -101,18 +138,27 @@ async function readZip(bytes: Uint8Array, limits: ArchiveLimits): Promise<Archiv
     if (view.getUint32(i, true) === 0x06054b50) { eocd = i; break }
   }
   if (eocd < 0) throw new ArchiveError('Not a valid ZIP file')
-  const totalEntries = view.getUint16(eocd + 10, true)
-  const cdSize = view.getUint32(eocd + 12, true)
-  const cdOffset = view.getUint32(eocd + 16, true)
+  let totalEntries = view.getUint16(eocd + 10, true)
+  let cdSize = view.getUint32(eocd + 12, true)
+  let cdOffset = view.getUint32(eocd + 16, true)
   if (totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
-    throw new ArchiveError('ZIP64 archives are not supported yet')
+    if (eocd < 20 || view.getUint32(eocd - 20, true) !== 0x07064b50) {
+      throw new ArchiveError('Archive is corrupted or unsupported')
+    }
+    const zip64Offset = readSafeU64(view, eocd - 20 + 8)
+    if (zip64Offset + 56 > bytes.length || view.getUint32(zip64Offset, true) !== 0x06064b50) {
+      throw new ArchiveError('Archive is corrupted or unsupported')
+    }
+    totalEntries = readSafeU64(view, zip64Offset + 32)
+    cdSize = readSafeU64(view, zip64Offset + 40)
+    cdOffset = readSafeU64(view, zip64Offset + 48)
   }
-  if (totalEntries > limits.maxEntries) throw new ArchiveError('Archive has too many entries')
+  if (budget.entries + totalEntries > limits.maxEntries) throw new ArchiveError('Archive has too many entries')
+  budget.entries += totalEntries
   const decoder = new TextDecoder('utf-8')
   const out: ArchiveResult = { files: [], skipped: [] }
   const { skipped } = out
   const seen = new Set<string>()
-  let runningTotal = 0
   let offset = cdOffset
   for (let n = 0; n < totalEntries; n++) {
     if (offset + 46 > bytes.length || view.getUint32(offset, true) !== 0x02014b50) {
@@ -120,13 +166,35 @@ async function readZip(bytes: Uint8Array, limits: ArchiveLimits): Promise<Archiv
     }
     const flags = view.getUint16(offset + 8, true)
     const method = view.getUint16(offset + 10, true)
-    const compressedSize = view.getUint32(offset + 20, true)
-    const uncompressedSize = view.getUint32(offset + 24, true)
+    let compressedSize = view.getUint32(offset + 20, true)
+    let uncompressedSize = view.getUint32(offset + 24, true)
     const nameLen = view.getUint16(offset + 28, true)
     const extraLen = view.getUint16(offset + 30, true)
     const commentLen = view.getUint16(offset + 32, true)
-    const localOffset = view.getUint32(offset + 42, true)
+    let localOffset = view.getUint32(offset + 42, true)
     const name = decoder.decode(bytes.subarray(offset + 46, offset + 46 + nameLen))
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
+      const extraStart = offset + 46 + nameLen
+      const extraEnd = extraStart + extraLen
+      let pos = extraStart
+      let found = false
+      while (pos + 4 <= extraEnd) {
+        const id = view.getUint16(pos, true)
+        const size = view.getUint16(pos + 2, true)
+        const fieldStart = pos + 4
+        if (fieldStart + size > extraEnd) break
+        if (id === 0x0001) {
+          found = true
+          let p = fieldStart
+          if (uncompressedSize === 0xffffffff) { if (p + 8 > fieldStart + size) throw new ArchiveError('Archive is corrupted or unsupported'); uncompressedSize = readSafeU64(view, p); p += 8 }
+          if (compressedSize === 0xffffffff) { if (p + 8 > fieldStart + size) throw new ArchiveError('Archive is corrupted or unsupported'); compressedSize = readSafeU64(view, p); p += 8 }
+          if (localOffset === 0xffffffff) { if (p + 8 > fieldStart + size) throw new ArchiveError('Archive is corrupted or unsupported'); localOffset = readSafeU64(view, p); p += 8 }
+          break
+        }
+        pos = fieldStart + size
+      }
+      if (!found) throw new ArchiveError('Archive is corrupted or unsupported')
+    }
     offset += 46 + nameLen + extraLen + commentLen
 
     if (name.endsWith('/')) continue
@@ -160,16 +228,16 @@ async function readZip(bytes: Uint8Array, limits: ArchiveLimits): Promise<Archiv
     const compressed = bytes.subarray(dataStart, dataStart + compressedSize)
     let data: Uint8Array
     if (method === 0) {
-      if (runningTotal + compressedSize > limits.maxTotalBytes) {
+      if (budget.bytes + compressedSize > limits.maxTotalBytes) {
         throw new ArchiveError('Archive is too large to open safely')
       }
       data = compressed.slice()
     } else {
-      const limit = Math.min(limits.maxFileBytes, limits.maxTotalBytes - runningTotal)
+      const limit = Math.min(limits.maxFileBytes, limits.maxTotalBytes - budget.bytes)
       if (limit < 0) throw new ArchiveError('Archive is too large to open safely')
       data = await decompress(compressed, 'deflate-raw', limit)
     }
-    runningTotal += data.byteLength
+    budget.bytes += data.byteLength
     addFile(out, seen, data, safe)
   }
   return out
@@ -212,16 +280,14 @@ function isZeroBlock(bytes: Uint8Array, start: number): boolean {
   return true
 }
 
-async function readTar(bytes: Uint8Array, limits: ArchiveLimits): Promise<ArchiveResult> {
+async function readTar(bytes: Uint8Array, limits: ArchiveLimits, budget: Budget): Promise<ArchiveResult> {
   if (bytes.length < 512) throw new ArchiveError('Not a valid TAR file')
   const decoder = new TextDecoder('utf-8')
   const out: ArchiveResult = { files: [], skipped: [] }
   const { skipped } = out
   const seen = new Set<string>()
-  let runningTotal = 0
   let pendingName: string | null = null
   let offset = 0
-  let entryCount = 0
   while (offset + 512 <= bytes.length) {
     if (isZeroBlock(bytes, offset)) break
     const checksumField = bytes.subarray(offset + 148, offset + 156)
@@ -241,8 +307,7 @@ async function readTar(bytes: Uint8Array, limits: ArchiveLimits): Promise<Archiv
     if (dataEnd > bytes.length) throw new ArchiveError('Archive is corrupted or unsupported')
     const dataBlocks = Math.ceil(size / 512)
     const nextOffset = dataStart + dataBlocks * 512
-    entryCount++
-    if (entryCount > limits.maxEntries) throw new ArchiveError('Archive has too many entries')
+    budgetEntry(budget, limits)
 
     if (typeflag === 'L') {
       pendingName = decoder.decode(bytes.subarray(dataStart, dataEnd)).replace(/\0+$/, '')
@@ -281,35 +346,129 @@ async function readTar(bytes: Uint8Array, limits: ArchiveLimits): Promise<Archiv
       offset = nextOffset
       continue
     }
-    if (runningTotal + size > limits.maxTotalBytes) {
+    if (budget.bytes + size > limits.maxTotalBytes) {
       throw new ArchiveError('Archive is too large to open safely')
     }
-    runningTotal += size
+    budget.bytes += size
     addFile(out, seen, bytes.slice(dataStart, dataEnd), safe)
     offset = nextOffset
   }
   return out
 }
 
-export async function readArchive(file: File, limits: ArchiveLimits = DEFAULT_LIMITS): Promise<ArchiveResult> {
+async function readDeb(bytes: Uint8Array, limits: ArchiveLimits, budget: Budget): Promise<ArchiveResult> {
+  const magic = new TextDecoder().decode(bytes.subarray(0, 8))
+  if (bytes.length < 8 || magic !== '!<arch>\n') throw new ArchiveError('Not a valid DEB package')
+  const decoder = new TextDecoder('utf-8')
+  const out: ArchiveResult = { files: [], skipped: [] }
+  const seen = new Set<string>()
+  let offset = 8
+  while (offset < bytes.length) {
+    if (offset + 60 > bytes.length) throw new ArchiveError('Not a valid DEB package')
+    const header = bytes.subarray(offset, offset + 60)
+    if (header[58] !== 0x60 || header[59] !== 0x0a) throw new ArchiveError('Not a valid DEB package')
+    const sizeText = decoder.decode(header.subarray(48, 58)).trim()
+    if (!/^\d+$/.test(sizeText)) throw new ArchiveError('Not a valid DEB package')
+    const size = Number(sizeText)
+    const dataStart = offset + 60
+    const dataEnd = dataStart + size
+    if (dataEnd > bytes.length) throw new ArchiveError('Not a valid DEB package')
+    const data = bytes.slice(dataStart, dataEnd)
+    let name = decoder.decode(header.subarray(0, 16)).replace(/ +$/, '')
+    if (name.endsWith('/')) name = name.slice(0, -1).replace(/ +$/, '')
+    budgetEntry(budget, limits)
+    if (name === 'debian-binary') {
+      if (budget.bytes + data.byteLength > limits.maxTotalBytes) {
+        throw new ArchiveError('Archive is too large to open safely')
+      }
+      budget.bytes += data.byteLength
+      addFile(out, seen, data, 'debian-binary')
+    } else if (name === 'control.tar' || name === 'control.tar.gz' || name === 'data.tar' || name === 'data.tar.gz') {
+      const prefix = name.startsWith('control.') ? 'control' : 'data'
+      const tarBytes = name.endsWith('.gz') ? await decompress(data, 'gzip', remaining(limits, budget)) : data
+      const inner = await readTar(tarBytes, limits, budget)
+      for (const f of inner.files) addRelFile(out, seen, f.file, `${prefix}/${f.path}`)
+      for (const s of inner.skipped) out.skipped.push({ path: `${prefix}/${s.path}`, reason: s.reason })
+    } else if ((name.startsWith('control.') || name.startsWith('data.')) && /\.(xz|zst|bz2|lzma)$/.test(name)) {
+      out.skipped.push({ path: name, reason: `unsupported compression (${name.slice(name.lastIndexOf('.') + 1)})` })
+    } else {
+      out.skipped.push({ path: name, reason: 'unknown package member' })
+    }
+    offset = dataEnd + (size % 2)
+  }
+  return out
+}
+
+async function expandNested(
+  result: ArchiveResult,
+  limits: ArchiveLimits,
+  budget: Budget,
+  options: ReadOptions,
+  depth: number,
+): Promise<ArchiveResult> {
+  const maxDepth = options.maxDepth ?? 3
+  if (options.nested === false || depth >= maxDepth) return result
+  const files: RelFile[] = []
+  const skipped = [...result.skipped]
+  const seen = new Set<string>()
+  for (const f of result.files) {
+    if (!isArchiveName(f.path)) {
+      if (!seen.has(f.path)) { seen.add(f.path); files.push(f) }
+      continue
+    }
+    const bytes = new Uint8Array(await f.file.arrayBuffer())
+    try {
+      const inner = await readArchiveBytes(new File([bytes as BlobPart], f.path.split('/').pop() ?? f.path), limits, budget, options, depth + 1)
+      for (const innerFile of inner.files) {
+        const path = `${f.path}/${innerFile.path}`
+        if (seen.has(path)) { skipped.push({ path, reason: 'duplicate path' }); continue }
+        seen.add(path)
+        files.push({ file: innerFile.file, path }) // reuse the extracted File, no extra copy
+      }
+      for (const s of inner.skipped) skipped.push({ path: `${f.path}/${s.path}`, reason: s.reason })
+    } catch (err) {
+      if (err instanceof ArchiveError && (err.message === 'Archive has too many entries' || err.message === 'Archive is too large to open safely')) throw err
+      if (!seen.has(f.path)) { seen.add(f.path); files.push(f) }
+      skipped.push({ path: f.path, reason: `could not open nested archive: ${err instanceof Error ? err.message : 'unknown error'}` })
+    }
+  }
+  return { files, skipped }
+}
+
+export async function readArchive(file: File, limits: ArchiveLimits = DEFAULT_LIMITS, options: ReadOptions = {}): Promise<ArchiveResult> {
   if (!isArchiveName(file.name)) throw new ArchiveError('Unsupported archive type')
   // The whole archive is read into memory, so refuse files that could never fit the limit.
   if (file.size > limits.maxTotalBytes) throw new ArchiveError('Archive is too large to open safely')
-  return stripCommonRoot(await readArchiveBytes(file, limits))
+  const budget: Budget = { entries: 0, bytes: 0 }
+  const result = await readArchiveBytes(file, limits, budget, options, 1)
+  if (file.name.toLowerCase().endsWith('.deb')) return result
+  return stripCommonRoot(result)
 }
 
-async function readArchiveBytes(file: File, limits: ArchiveLimits): Promise<ArchiveResult> {
+async function readArchiveBytes(file: File, limits: ArchiveLimits, budget: Budget, options: ReadOptions, depth: number): Promise<ArchiveResult> {
   const lower = file.name.toLowerCase()
+  if (file.size > limits.maxTotalBytes) throw new ArchiveError('Archive is too large to open safely')
+  let result: ArchiveResult
   if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
     const compressed = new Uint8Array(await file.arrayBuffer())
-    const decompressed = await decompress(compressed, 'gzip', limits.maxTotalBytes)
-    return readTar(decompressed, limits)
+    const decompressed = await decompress(compressed, 'gzip', remaining(limits, budget))
+    result = await readTar(decompressed, limits, budget)
+  } else if (lower.endsWith('.tar')) {
+    result = await readTar(new Uint8Array(await file.arrayBuffer()), limits, budget)
+  } else if (['.zip', '.jar', '.war', '.ear'].some((ext) => lower.endsWith(ext))) {
+    result = await readZip(new Uint8Array(await file.arrayBuffer()), limits, budget)
+  } else if (lower.endsWith('.gz')) {
+    const limit = Math.min(limits.maxFileBytes, limits.maxTotalBytes - budget.bytes)
+    if (limit < 0) throw new ArchiveError('Archive is too large to open safely')
+    const decompressed = await decompress(new Uint8Array(await file.arrayBuffer()), 'gzip', limit)
+    budgetEntry(budget, limits)
+    budget.bytes += decompressed.byteLength
+    const name = file.name.slice(0, -3) || 'file'
+    result = { files: [toFile(decompressed, name)], skipped: [] }
+  } else if (lower.endsWith('.deb')) {
+    result = await readDeb(new Uint8Array(await file.arrayBuffer()), limits, budget)
+  } else {
+    throw new ArchiveError('Unsupported archive type')
   }
-  if (lower.endsWith('.tar')) {
-    return readTar(new Uint8Array(await file.arrayBuffer()), limits)
-  }
-  if (['.zip', '.jar', '.war', '.ear'].some((ext) => lower.endsWith(ext))) {
-    return readZip(new Uint8Array(await file.arrayBuffer()), limits)
-  }
-  throw new ArchiveError('Unsupported archive type')
+  return expandNested(result, limits, budget, options, depth)
 }

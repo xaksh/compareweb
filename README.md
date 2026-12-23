@@ -11,8 +11,11 @@ the browser. No backend, no uploads — files never leave your machine.
   line numbers, word-level highlighting on changed lines, syntax highlighting.
 - **Merge** — take any change block from one side into the other, then download.
 - **Folders** — compare two directories, hash-matched with SHA-256, filter by
-  status, click a file to diff it. ZIP/JAR/WAR/EAR, TAR and TAR.GZ archives
-  can be opened as folders (read-only, in the browser). Files are only read
+  status, click a file to diff it. ZIP/JAR/WAR/EAR (incl. ZIP64), TAR, TAR.GZ,
+  .gz and .deb archives, including nested archives and archives inside picked
+  folders, can be opened as folders (read-only, in the browser), and files can
+  be saved out of a folder or archive. Moved/renamed files are detected by
+  identical contents. Files are only read
   when needed (different sizes are detected without reading; optional quick
   mode trusts size + modified date).
 - **Options** — ignore whitespace / case / blank lines, context filtering,
