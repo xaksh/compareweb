@@ -1,6 +1,7 @@
 {
   "name": "compareweb",
   "version": "1.0.0",
+  "type": "module",
   "description": "In-browser diff, merge and folder compare",
   "scripts": {
     "dev": "vite",
