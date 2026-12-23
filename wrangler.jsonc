@@ -1,0 +1,11 @@
+{
+  // Static site on Cloudflare Workers: serve the Vite build output, no Worker code.
+  // public/_headers (copied into dist/) sets the security headers.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "compareweb",
+  "compatibility_date": "2026-12-17",
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  }
+}
