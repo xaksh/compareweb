@@ -1,55 +1,22 @@
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, File, FileDiff, Plus, Minus, Equal, Search, Loader2, AlertTriangle } from 'lucide-react'
-import { formatBytes, hashText, isBinaryName } from '../lib/diff'
+import { formatBytes } from '../lib/diff'
 import { entriesFromDataTransfer, fromDroppedEntries, fromInputFiles, type RelFile } from '../lib/files'
 import { ArchiveError, isArchiveName, readArchive } from '../lib/archive'
-
-export interface FolderEntry { path: string; size: number; text: string | null; hash: string; binary: boolean }
-
-export type FileStatus = 'same' | 'changed' | 'added' | 'removed' | 'binary'
-
-export interface FolderComparison {
-  left: Map<string, FolderEntry>
-  right: Map<string, FolderEntry>
-  rows: { path: string; status: FileStatus; left?: FolderEntry; right?: FolderEntry }[]
-}
-
-async function readDirectory(files: RelFile[]): Promise<Map<string, FolderEntry>> {
-  const entries = new Map<string, FolderEntry>()
-  for (const { file, path } of files) {
-    const binary = isBinaryName(file.name)
-    let text: string | null = null
-    let hash = ''
-    if (binary || file.size > 2 * 1024 * 1024) {
-      hash = '' // hashed lazily / shown as size-only comparison
-    } else {
-      text = await file.text()
-      hash = await hashText(text)
-    }
-    entries.set(path, { path, size: file.size, text, hash, binary })
-  }
-  return entries
-}
-
-export function compareFolders(left: Map<string, FolderEntry>, right: Map<string, FolderEntry>): FolderComparison {
-  const paths = [...new Set([...left.keys(), ...right.keys()])].sort()
-  const rows = paths.map((path) => {
-    const l = left.get(path)
-    const r = right.get(path)
-    if (l && !r) return { path, status: 'removed' as const, left: l }
-    if (!l && r) return { path, status: 'added' as const, right: r }
-    if (l!.binary || r!.binary || !l!.hash || !r!.hash) return { path, status: 'binary' as const, left: l, right: r }
-    return { path, status: l!.hash === r!.hash ? ('same' as const) : ('changed' as const), left: l, right: r }
-  })
-  return { left, right, rows }
-}
+import { compareFolders, readText, scanFiles, TEXT_LIMIT, type CompareMode, type CompareResult, type FileStatus, type FolderEntry } from '../lib/folder'
 
 const STATUS_META: Record<FileStatus, { label: string; icon: typeof Equal; cls: string }> = {
   same: { label: 'Identical', icon: Equal, cls: 'text-zinc-400' },
   changed: { label: 'Modified', icon: FileDiff, cls: 'text-amber-600 dark:text-amber-400' },
   added: { label: 'Only in right', icon: Plus, cls: 'text-green-600 dark:text-green-400' },
   removed: { label: 'Only in left', icon: Minus, cls: 'text-red-600 dark:text-red-400' },
-  binary: { label: 'Binary / large', icon: File, cls: 'text-sky-600 dark:text-sky-400' },
+  unchecked: { label: 'Not compared', icon: File, cls: 'text-sky-600 dark:text-sky-400' },
+}
+
+const DECIDED_BY_TITLE: Record<string, string> = {
+  size: 'Sizes differ (not read)',
+  date: 'Same size and modified date (not read)',
+  content: 'Compared by SHA-256',
 }
 
 export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: string, left: string, right: string, leftName: string, rightName: string) => void }) {
@@ -58,6 +25,10 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
   const [busy, setBusy] = useState<'left' | 'right' | null>(null)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<'all' | FileStatus>('all')
+  const [mode, setMode] = useState<CompareMode>('content')
+  const [result, setResult] = useState<CompareResult | null>(null)
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
+  const [compareError, setCompareError] = useState<string | null>(null)
   const leftInput = useRef<HTMLInputElement>(null)
   const rightInput = useRef<HTMLInputElement>(null)
   const leftArchiveInput = useRef<HTMLInputElement>(null)
@@ -80,7 +51,7 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     try {
       const files = await source
       if (!files.length) return
-      const map = await readDirectory(files)
+      const map = scanFiles(files, { trustDates: true })
       setSource(side, { label: `${map.size} files loaded`, skipped: [] })
       if (side === 'left') setLeftMap(map); else setRightMap(map)
     } finally { setBusy(null) }
@@ -96,7 +67,7 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
         setArchiveError(side, result.skipped.length ? `No readable files (${result.skipped.length} skipped)` : 'This archive has no files')
         return
       }
-      const map = await readDirectory(result.files)
+      const map = scanFiles(result.files, { trustDates: false })
       if (side === 'left') setLeftMap(map); else setRightMap(map)
       setSource(side, { label: `${file.name} · ${result.files.length} files`, skipped: result.skipped })
     } catch (err) {
@@ -104,14 +75,37 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     } finally { setBusy(null) }
   }, [setArchiveError, setSource])
 
-  const comparison = useMemo(() => (leftMap && rightMap ? compareFolders(leftMap, rightMap) : null), [leftMap, rightMap])
-  const counts = useMemo(() => {
-    const c: Record<FileStatus, number> = { same: 0, changed: 0, added: 0, removed: 0, binary: 0 }
-    comparison?.rows.forEach((r) => c[r.status]++)
-    return c
-  }, [comparison])
+  useEffect(() => {
+    if (!leftMap || !rightMap) return
+    const controller = new AbortController()
+    setResult(null)
+    setProgress(null)
+    setCompareError(null)
+    compareFolders(leftMap, rightMap, mode, {
+      signal: controller.signal,
+      onProgress: (done, total) => setProgress({ done, total }),
+    }).then(
+      (res) => {
+        if (controller.signal.aborted) return
+        setResult(res)
+        setProgress(null)
+      },
+      (err: unknown) => {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return
+        setProgress(null)
+        setCompareError(err instanceof Error && err.message ? `Comparison failed: ${err.message}` : 'Comparison failed')
+      },
+    )
+    return () => controller.abort()
+  }, [leftMap, rightMap, mode])
 
-  const visible = comparison?.rows.filter((r) =>
+  const counts = useMemo(() => {
+    const c: Record<FileStatus, number> = { same: 0, changed: 0, added: 0, removed: 0, unchecked: 0 }
+    result?.rows.forEach((r) => c[r.status]++)
+    return c
+  }, [result])
+
+  const visible = result?.rows.filter((r) =>
     (filter === 'all' || r.status === filter) &&
     (!query || r.path.toLowerCase().includes(query.toLowerCase())),
   ) ?? []
@@ -146,6 +140,15 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     )
   }
 
+  const openFile = async (r: { path: string; left?: FolderEntry; right?: FolderEntry }) => {
+    try {
+      const [leftText, rightText] = await Promise.all([readText(r.left), readText(r.right)])
+      onOpenFile(r.path, leftText ?? '', rightText ?? '', r.path, r.path)
+    } catch {
+      setCompareError(`Could not read ${r.path}. It may have changed on disk; load the folder again.`)
+    }
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-4">
       <input ref={leftInput} type="file" hidden multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(e) => e.target.files && void load('left', fromInputFiles(e.target.files))} />
@@ -156,14 +159,29 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
         {dropZone('left', 'Left folder', leftMap)}
         {dropZone('right', 'Right folder', rightMap)}
       </div>
-      <p className="flex items-center gap-2 text-xs text-zinc-500"><AlertTriangle size={13} /> Files are hashed locally in your browser (SHA-256). Text files up to 2&nbsp;MB are compared by content; larger/binary files are listed by size only.</p>
+      <p className="flex items-center gap-2 text-xs text-zinc-500"><AlertTriangle size={13} /> Files are compared locally in your browser. Different sizes are marked modified without reading; same-size files are hashed (SHA-256) unless Quick mode trusts their modified date (dates are not used for archives). Files over 256 MB are not compared.</p>
 
-      {comparison && (
+      {leftMap && rightMap && (
+        <div className="flex items-center gap-2">
+          <div className="flex rounded-full border border-zinc-300 p-0.5 dark:border-zinc-700">
+            <button onClick={() => setMode('content')} title="Different sizes are marked modified without reading; same-size files are compared by SHA-256."
+              className={`rounded-full px-3 py-1 text-xs ${mode === 'content' ? 'border border-sky-500 bg-sky-500 text-white' : 'border border-transparent'}`}>Verify contents</button>
+            <button onClick={() => setMode('quick')} title="Also treats files with the same size and modified date as identical without reading them. Faster, but can miss edits that kept the date."
+              className={`rounded-full px-3 py-1 text-xs ${mode === 'quick' ? 'border border-sky-500 bg-sky-500 text-white' : 'border border-transparent'}`}>Quick: size + date</button>
+          </div>
+          {progress && !result && (
+            <span className="flex items-center gap-2 text-xs text-zinc-500"><Loader2 size={13} className="animate-spin" /> Comparing… {progress.done.toLocaleString()} / {progress.total.toLocaleString()}</span>
+          )}
+          {compareError && <span className="text-xs text-red-600 dark:text-red-400">{compareError}</span>}
+        </div>
+      )}
+
+      {result && (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            {(['all', 'changed', 'added', 'removed', 'same', 'binary'] as const).map((f) => (
+            {(['all', 'changed', 'added', 'removed', 'same', 'unchecked'] as const).map((f) => (
               <button key={f} onClick={() => setFilter(f)} className={`rounded-full border px-3 py-1 text-xs capitalize ${filter === f ? 'border-sky-500 bg-sky-500 text-white' : 'border-zinc-300 dark:border-zinc-700'}`}>
-                {f === 'all' ? `All (${comparison.rows.length})` : `${f} (${counts[f]})`}
+                {f === 'all' ? `All (${result.rows.length})` : `${f} (${counts[f]})`}
               </button>
             ))}
             <label className="ml-auto flex items-center gap-2 rounded-lg border border-zinc-300 px-2 py-1 dark:border-zinc-700">
@@ -171,6 +189,9 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
               <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter paths…" className="w-44 bg-transparent text-sm outline-none" />
             </label>
           </div>
+          <p className="text-xs text-zinc-500">
+            Read {result.stats.hashed} files ({formatBytes(result.stats.bytesRead)}) · {(result.stats.bySize + result.stats.byDate).toLocaleString()} decided without reading
+          </p>
           <div className="scroll-thin min-h-0 flex-1 overflow-auto rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900/60">
             <table className="w-full text-sm">
               <thead className="sticky top-0 bg-zinc-50 dark:bg-zinc-900"><tr>
@@ -183,11 +204,12 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
                 {visible.map((r) => {
                   const meta = STATUS_META[r.status]
                   const Icon = meta.icon
-                  const openable = r.left?.text != null || r.right?.text != null
+                  const openable = [r.left, r.right].some((e) => e && !e.binary && e.size <= TEXT_LIMIT)
+                  const statusTitle = r.error ? `Could not read: ${r.error}` : r.decidedBy ? DECIDED_BY_TITLE[r.decidedBy] : r.status === 'unchecked' ? 'Larger than 256 MB, not compared' : undefined
                   return (
-                    <tr key={r.path} onClick={() => openable && onOpenFile(r.path, r.left?.text ?? '', r.right?.text ?? '', r.path, r.path)}
+                    <tr key={r.path} onClick={() => openable && void openFile(r)}
                         className={`border-t border-zinc-100 dark:border-zinc-800 ${openable ? 'cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800/60' : ''}`}>
-                      <td className={`px-3 py-2 ${meta.cls}`}><span className="flex items-center gap-1.5"><Icon size={14} />{meta.label}</span></td>
+                      <td className={`px-3 py-2 ${meta.cls}`} title={statusTitle}><span className="flex items-center gap-1.5"><Icon size={14} />{meta.label}</span></td>
                       <td className="px-3 py-2 font-mono text-[13px]">{r.path}</td>
                       <td className="px-3 py-2 text-right tabular-nums text-zinc-500">{r.left ? formatBytes(r.left.size) : '—'}</td>
                       <td className="px-3 py-2 text-right tabular-nums text-zinc-500">{r.right ? formatBytes(r.right.size) : '—'}</td>
