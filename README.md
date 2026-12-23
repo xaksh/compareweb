@@ -1,5 +1,7 @@
 # CompareWeb
 
+Live at **https://compare.aksh.me**
+
 A modern, lightweight diff / merge / folder-compare tool that runs entirely in
 the browser. No backend, no uploads — files never leave your machine.
 
@@ -47,3 +49,11 @@ npm run build
 - Multi-line syntax constructs (block comments, template strings) are
   highlighted per line — an accepted trade-off for a lightweight client.
 - Files up to 2 MB are content-hashed; larger/binary files are listed by size.
+
+## Feedback
+
+Feature ideas and bug reports are welcome: [open an issue](https://github.com/xaksh/compareweb/issues/new/choose).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

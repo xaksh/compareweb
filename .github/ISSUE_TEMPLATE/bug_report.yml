@@ -1,0 +1,22 @@
+name: Bug report
+description: Something on compare.aksh.me doesn't work as expected
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Small example
+      description: Two short snippets that show the problem, if you can share them. Please don't paste anything private.
+      render: text
+  - type: input
+    id: browser
+    attributes:
+      label: Browser and OS
+      placeholder: e.g. Firefox 135 on Windows 11
