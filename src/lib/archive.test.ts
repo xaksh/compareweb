@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { ArchiveError, DEFAULT_LIMITS, isArchiveName, readArchive, safeArchivePath } from './archive'
+import { ArchiveError, BOMB_MIN_BYTES, DEFAULT_LIMITS, checkRatio, LIMIT_PRESETS, PRESET_ORDER, isArchiveName, largerPresets, readArchive, safeArchivePath } from './archive'
 import { currentOpener, repairName, setLibarchiveOpener, type LibarchiveOpener, type LibarchiveReader } from './libarchive'
 
 /** Raw single-entry ZIP whose headers may lie about sizes (what an attacker can do). */
@@ -510,6 +510,53 @@ describe('archives part 2', () => {
   })
 })
 
+describe('limit presets', () => {
+  it('ArchiveError derives a code from the limit messages', () => {
+    expect(new ArchiveError('Archive is too large to open safely').code).toBe('too-large')
+    expect(new ArchiveError('Archive has too many entries').code).toBe('too-many-entries')
+    expect(new ArchiveError('Not a valid ZIP file').code).toBe('other')
+    expect(new ArchiveError('Not a valid ZIP file', 'too-large').code).toBe('too-large')
+    expect(new ArchiveError('Archive is too large to open safely', 'other').code).toBe('other')
+  })
+
+  it('readArchive limit errors carry their code', async () => {
+    const zip = await makeZip([
+      { name: 'a.txt', data: '1' },
+      { name: 'b.txt', data: '2' },
+    ])
+    try {
+      await readArchive(toFile(zip, 'test.zip'), { ...DEFAULT_LIMITS, maxEntries: 1 })
+      expect.unreachable()
+    } catch (err) {
+      expect(err).toBeInstanceOf(ArchiveError)
+      expect((err as ArchiveError).code).toBe('too-many-entries')
+    }
+    const bigZip = await makeZip([{ name: 'a.txt', data: 'x'.repeat(2000) }])
+    try {
+      await readArchive(toFile(bigZip, 'big.zip'), { ...DEFAULT_LIMITS, maxTotalBytes: 1000 })
+      expect.unreachable()
+    } catch (err) {
+      expect(err).toBeInstanceOf(ArchiveError)
+      expect((err as ArchiveError).code).toBe('too-large')
+    }
+  })
+
+  it('limit presets grow monotonically', () => {
+    for (const key of ['maxEntries', 'maxTotalBytes', 'maxFileBytes'] as const) {
+      expect(LIMIT_PRESETS.large.limits[key]).toBeGreaterThan(LIMIT_PRESETS.standard.limits[key])
+      expect(LIMIT_PRESETS.max.limits[key]).toBeGreaterThan(LIMIT_PRESETS.large.limits[key])
+    }
+    expect(LIMIT_PRESETS.max.limits.maxTotalBytes).toBeLessThan(2 ** 31)
+    expect(PRESET_ORDER).toEqual(['standard', 'large', 'max'])
+  })
+
+  it('largerPresets lists only bigger presets', () => {
+    expect(largerPresets('standard')).toEqual(['large', 'max'])
+    expect(largerPresets('large')).toEqual(['max'])
+    expect(largerPresets('max')).toEqual([])
+  })
+})
+
 describe('safeArchivePath', () => {
   it('safeArchivePath normalises and rejects unsafe paths', () => {
     expect(safeArchivePath('./src//a.txt')).toBe('src/a.txt')
@@ -562,11 +609,12 @@ describe('review fixes (part 2)', () => {
   })
 })
 
+// Node's fs is loaded dynamically so the browser tsconfig needs no Node type definitions.
+const nodeFs = import('node:fs' as string) as Promise<{ readFileSync(path: URL): Uint8Array }>
+const fixture = async (name: string) =>
+  new File([(await nodeFs).readFileSync(new URL(`./__fixtures__/${name}`, import.meta.url)) as BlobPart], name)
+
 describe('archives part 3: xz, zstd, bzip2, 7z, RAR', () => {
-  // Node's fs is loaded dynamically so the browser tsconfig needs no Node type definitions.
-  const nodeFs = import('node:fs' as string) as Promise<{ readFileSync(path: URL): Uint8Array }>
-  const fixture = async (name: string) =>
-    new File([(await nodeFs).readFileSync(new URL(`./__fixtures__/${name}`, import.meta.url)) as BlobPart], name)
 
   beforeAll(async () => {
     setLibarchiveOpener(async (file) => {
@@ -596,8 +644,9 @@ describe('archives part 3: xz, zstd, bzip2, 7z, RAR', () => {
 
   it('stops xz, zstd and bzip2 bombs at the size limit', async () => {
     for (const name of ['zeros-50mb.xz', 'zeros-50mb.zst', 'zeros-50mb.bz2']) {
+      // Stopped at 1 MB either way; whether it is reported as too large or as a bomb depends on the ratio.
       await expect(readArchive(await fixture(name), { ...DEFAULT_LIMITS, maxFileBytes: 1024 * 1024 }))
-        .rejects.toThrow('Archive is too large to open safely')
+        .rejects.toBeInstanceOf(ArchiveError)
     }
   })
 
@@ -681,6 +730,71 @@ describe('libarchive pre-checks (review)', () => {
     await expect(readArchive(new File(['x'], 'one-big.7z'), { ...DEFAULT_LIMITS, maxFileBytes: 1024 * 1024 }))
       .rejects.toThrow('Archive is too large to open safely')
     expect(calls.extract).toBe(0)
+  })
+
+  it('refuses a 7z whose declared sizes are bomb-like before extracting', async () => {
+    const { reader, calls } = fake([300 * 1024 * 1024])
+    realOpener ??= currentOpener()
+    setLibarchiveOpener(async () => reader)
+    const big = { maxEntries: 10, maxTotalBytes: 2_000_000_000, maxFileBytes: 1_000_000_000 }
+    await expect(readArchive(new File(['x'], 'tiny.7z'), big)).rejects.toThrow('decompression bomb')
+    expect(calls.extract).toBe(0)
+  })
+})
+
+describe('decompression bomb checks', () => {
+  /** Two central-directory entries sharing one compressed stream: the trick behind non-recursive zip bombs. */
+  function overlappingZip(): Uint8Array {
+    const single = rawZip('a.txt', 0, new TextEncoder().encode('hello'), 5)
+    const cdOffset = 30 + 5 + 5
+    const central = single.subarray(cdOffset, cdOffset + 46 + 5)
+    const second = central.slice()
+    second[46] = 'b'.charCodeAt(0) // same local header offset (0), different name
+    const eocd = new DataView(new ArrayBuffer(22))
+    eocd.setUint32(0, 0x06054b50, true); eocd.setUint16(8, 2, true); eocd.setUint16(10, 2, true)
+    eocd.setUint32(12, central.byteLength * 2, true); eocd.setUint32(16, cdOffset, true)
+    return concat(single.subarray(0, cdOffset), central, second, new Uint8Array(eocd.buffer))
+  }
+
+  const codeOf = async (p: Promise<unknown>) => {
+    try { await p } catch (err) { return err instanceof ArchiveError ? err.code : 'not ArchiveError' }
+    return 'resolved'
+  }
+
+  it('refuses ZIP entries that overlap as a bomb', async () => {
+    expect(await codeOf(readArchive(toFile(overlappingZip(), 'overlap.zip')))).toBe('bomb')
+  })
+
+  it('reads a normal two-entry ZIP (no false overlap)', async () => {
+    const zip = await makeZip([{ name: 'a.txt', data: 'a' }, { name: 'b.txt', data: 'b' }])
+    expect((await readArchive(toFile(zip, 'ok.zip'))).files).toHaveLength(2)
+  })
+
+  it('flags xz, zstd, bzip2 and gzip streams that expand past the ratio', async () => {
+    const limits = { ...DEFAULT_LIMITS, bombMinBytes: 1024 * 1024 }
+    for (const name of ['zeros-50mb.xz', 'zeros-50mb.zst', 'zeros-50mb.bz2']) {
+      expect(await codeOf(readArchive(await fixture(name), limits)), name).toBe('bomb')
+    }
+  })
+
+  it('reports a bomb, not a size problem, when the limit is hit at a bomb ratio', async () => {
+    // 16 MB out of at most 7.4 KB in (over 2000:1) when the limit is hit: a bigger limit would not help.
+    for (const name of ['zeros-50mb.xz', 'zeros-50mb.zst', 'zeros-50mb.bz2']) {
+      expect(await codeOf(readArchive(await fixture(name), { ...DEFAULT_LIMITS, maxFileBytes: 16 * 1024 * 1024 })), name).toBe('bomb')
+    }
+    // xz: 2 MB from 7.4 KB is under 300:1, plausible for real data, so it stays a size problem.
+    expect(await codeOf(readArchive(await fixture('zeros-50mb.xz'), { ...DEFAULT_LIMITS, maxFileBytes: 2 * 1024 * 1024 }))).toBe('too-large')
+  })
+
+  it('flags 7z archives whose declared sizes are bomb-like before extracting', async () => {
+    expect(await codeOf(readArchive(await fixture('zeros-50mb.7z'), { ...DEFAULT_LIMITS, bombMinBytes: 1024 * 1024 }))).toBe('bomb')
+  })
+
+  it('accepts ordinary archives and big-but-plausible ratios', async () => {
+    expect((await readArchive(await fixture('tree.tar.xz'))).files).toHaveLength(3)
+    expect(() => checkRatio(1024 * 1024, BOMB_MIN_BYTES * 2, DEFAULT_LIMITS)).not.toThrow() // 200:1
+    expect(() => checkRatio(1024, BOMB_MIN_BYTES - 1, DEFAULT_LIMITS)).not.toThrow()          // below the minimum
+    expect(() => checkRatio(1024, BOMB_MIN_BYTES + 1, DEFAULT_LIMITS)).toThrow(ArchiveError)
   })
 })
 
