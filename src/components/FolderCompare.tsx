@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { FolderOpen, File, FileDiff, Plus, Minus, Equal, Search, Loader2, AlertTriangle } from 'lucide-react'
+import { FolderOpen, File, FileDiff, Plus, Minus, Equal, Search, Loader2, AlertTriangle, Settings2, MoveRight, Download } from 'lucide-react'
 import { formatBytes } from '../lib/diff'
 import { entriesFromDataTransfer, fromDroppedEntries, fromInputFiles, type RelFile } from '../lib/files'
-import { ArchiveError, isArchiveName, readArchive } from '../lib/archive'
+import { ARCHIVE_EXTENSIONS, ArchiveError, DEFAULT_LIMITS, isArchiveName, readArchive } from '../lib/archive'
 import { compareFolders, readText, scanFiles, TEXT_LIMIT, type CompareMode, type CompareResult, type FileStatus, type FolderEntry } from '../lib/folder'
 
 const STATUS_META: Record<FileStatus, { label: string; icon: typeof Equal; cls: string }> = {
@@ -10,6 +10,7 @@ const STATUS_META: Record<FileStatus, { label: string; icon: typeof Equal; cls: 
   changed: { label: 'Modified', icon: FileDiff, cls: 'text-amber-600 dark:text-amber-400' },
   added: { label: 'Only in right', icon: Plus, cls: 'text-green-600 dark:text-green-400' },
   removed: { label: 'Only in left', icon: Minus, cls: 'text-red-600 dark:text-red-400' },
+  moved: { label: 'Moved', icon: MoveRight, cls: 'text-violet-600 dark:text-violet-400' },
   unchecked: { label: 'Not compared', icon: File, cls: 'text-sky-600 dark:text-sky-400' },
 }
 
@@ -19,7 +20,31 @@ const DECIDED_BY_TITLE: Record<string, string> = {
   content: 'Compared by SHA-256',
 }
 
+export interface ArchiveSettings { expandInFolders: boolean; nested: boolean; detectMoves: boolean }
+const DEFAULT_ARCHIVE_SETTINGS: ArchiveSettings = { expandInFolders: false, nested: true, detectMoves: true }
+const ARCHIVE_SETTINGS_KEY = 'compareweb.archiveSettings'
+
+function loadArchiveSettings(): ArchiveSettings {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(ARCHIVE_SETTINGS_KEY) ?? '')
+    if (parsed && typeof parsed === 'object') {
+      const p = parsed as Partial<ArchiveSettings>
+      return {
+        expandInFolders: typeof p.expandInFolders === 'boolean' ? p.expandInFolders : DEFAULT_ARCHIVE_SETTINGS.expandInFolders,
+        nested: typeof p.nested === 'boolean' ? p.nested : DEFAULT_ARCHIVE_SETTINGS.nested,
+        detectMoves: typeof p.detectMoves === 'boolean' ? p.detectMoves : DEFAULT_ARCHIVE_SETTINGS.detectMoves,
+      }
+    }
+  } catch { /* fall back to defaults */ }
+  return { ...DEFAULT_ARCHIVE_SETTINGS }
+}
+
 export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: string, left: string, right: string, leftName: string, rightName: string) => void }) {
+  const [settings, setSettings] = useState<ArchiveSettings>(loadArchiveSettings)
+  const [optionsOpen, setOptionsOpen] = useState(false)
+  useEffect(() => {
+    try { localStorage.setItem(ARCHIVE_SETTINGS_KEY, JSON.stringify(settings)) } catch { /* storage unavailable */ }
+  }, [settings])
   const [leftMap, setLeftMap] = useState<Map<string, FolderEntry> | null>(null)
   const [rightMap, setRightMap] = useState<Map<string, FolderEntry> | null>(null)
   const [busy, setBusy] = useState<'left' | 'right' | null>(null)
@@ -51,17 +76,39 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     try {
       const files = await source
       if (!files.length) return
-      const map = scanFiles(files, { trustDates: true })
-      setSource(side, { label: `${map.size} files loaded`, skipped: [] })
+      let expanded = files
+      const skipped: { path: string; reason: string }[] = []
+      const archiveInnerPaths = new Set<string>()
+      if (settings.expandInFolders) {
+        expanded = []
+        for (const item of files) {
+          if (!isArchiveName(item.file.name)) { expanded.push(item); continue }
+          try {
+            const result = await readArchive(item.file, DEFAULT_LIMITS, { nested: settings.nested })
+            for (const inner of result.files) {
+              const path = `${item.path}/${inner.path}`
+              archiveInnerPaths.add(path)
+              expanded.push({ ...inner, path })
+            }
+            for (const s of result.skipped) skipped.push({ path: `${item.path}/${s.path}`, reason: s.reason })
+          } catch (err) {
+            expanded.push(item)
+            skipped.push({ path: item.path, reason: `could not open archive: ${err instanceof Error && err.message ? err.message : 'unknown error'}` })
+          }
+        }
+      }
+      const map = scanFiles(expanded, { trustDates: true })
+      for (const path of archiveInnerPaths) { const e = map.get(path); if (e) e.lastModified = null }
+      setSource(side, { label: `${map.size} files loaded`, skipped })
       if (side === 'left') setLeftMap(map); else setRightMap(map)
     } finally { setBusy(null) }
-  }, [setArchiveError, setSource])
+  }, [setArchiveError, setSource, settings.expandInFolders, settings.nested])
 
   const loadArchive = useCallback(async (side: 'left' | 'right', file: File) => {
     setBusy(side)
     setArchiveError(side, null)
     try {
-      const result = await readArchive(file)
+      const result = await readArchive(file, DEFAULT_LIMITS, { nested: settings.nested })
       if (!result.files.length) {
         // Keep whatever this side showed before; an empty archive is not a useful comparison.
         setArchiveError(side, result.skipped.length ? `No readable files (${result.skipped.length} skipped)` : 'This archive has no files')
@@ -73,7 +120,7 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     } catch (err) {
       setArchiveError(side, err instanceof ArchiveError ? err.message : 'Could not open this archive')
     } finally { setBusy(null) }
-  }, [setArchiveError, setSource])
+  }, [setArchiveError, setSource, settings.nested])
 
   useEffect(() => {
     if (!leftMap || !rightMap) return
@@ -83,6 +130,7 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     setCompareError(null)
     compareFolders(leftMap, rightMap, mode, {
       signal: controller.signal,
+      detectMoves: settings.detectMoves,
       onProgress: (done, total) => setProgress({ done, total }),
     }).then(
       (res) => {
@@ -97,10 +145,10 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
       },
     )
     return () => controller.abort()
-  }, [leftMap, rightMap, mode])
+  }, [leftMap, rightMap, mode, settings.detectMoves])
 
   const counts = useMemo(() => {
-    const c: Record<FileStatus, number> = { same: 0, changed: 0, added: 0, removed: 0, unchecked: 0 }
+    const c: Record<FileStatus, number> = { same: 0, changed: 0, added: 0, removed: 0, moved: 0, unchecked: 0 }
     result?.rows.forEach((r) => c[r.status]++)
     return c
   }, [result])
@@ -140,6 +188,33 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     )
   }
 
+  const downloadEntry = (entry: FolderEntry) => {
+    const url = URL.createObjectURL(entry.file)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = entry.path.split('/').pop() ?? entry.path
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    // Revoking synchronously can cancel the download in some browsers.
+    setTimeout(() => URL.revokeObjectURL(url), 30_000)
+  }
+
+  const sizeCell = (entry: FolderEntry | undefined) => (
+    <td className="px-3 py-2 text-right tabular-nums text-zinc-500">
+      {entry ? (
+        <span className="inline-flex items-center justify-end gap-1">
+          {formatBytes(entry.size)}
+          <button type="button" title="Save this file" aria-label="Save this file"
+            onClick={(e) => { e.stopPropagation(); downloadEntry(entry) }}
+            className="p-0.5 text-zinc-400 hover:text-sky-600 dark:hover:text-sky-400">
+            <Download size={13} />
+          </button>
+        </span>
+      ) : '—'}
+    </td>
+  )
+
   const openFile = async (r: { path: string; left?: FolderEntry; right?: FolderEntry }) => {
     try {
       const [leftText, rightText] = await Promise.all([readText(r.left), readText(r.right)])
@@ -153,33 +228,56 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-4">
       <input ref={leftInput} type="file" hidden multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(e) => e.target.files && void load('left', fromInputFiles(e.target.files))} />
       <input ref={rightInput} type="file" hidden multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(e) => e.target.files && void load('right', fromInputFiles(e.target.files))} />
-      <input ref={leftArchiveInput} type="file" hidden accept=".zip,.jar,.war,.ear,.tar,.tar.gz,.tgz" onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('left', f); e.target.value = '' }} />
-      <input ref={rightArchiveInput} type="file" hidden accept=".zip,.jar,.war,.ear,.tar,.tar.gz,.tgz" onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('right', f); e.target.value = '' }} />
+      <input ref={leftArchiveInput} type="file" hidden accept={ARCHIVE_EXTENSIONS.join(',')} onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('left', f); e.target.value = '' }} />
+      <input ref={rightArchiveInput} type="file" hidden accept={ARCHIVE_EXTENSIONS.join(',')} onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('right', f); e.target.value = '' }} />
       <div className="grid gap-4 md:grid-cols-2">
         {dropZone('left', 'Left folder', leftMap)}
         {dropZone('right', 'Right folder', rightMap)}
       </div>
       <p className="flex items-center gap-2 text-xs text-zinc-500"><AlertTriangle size={13} /> Files are compared locally in your browser. Different sizes are marked modified without reading; same-size files are hashed (SHA-256) unless Quick mode trusts their modified date (dates are not used for archives). Files over 256 MB are not compared.</p>
 
-      {leftMap && rightMap && (
-        <div className="flex items-center gap-2">
+      <>
+        <div className="flex flex-wrap items-center gap-2">
+          {leftMap && rightMap && (
           <div className="flex rounded-full border border-zinc-300 p-0.5 dark:border-zinc-700">
             <button onClick={() => setMode('content')} title="Different sizes are marked modified without reading; same-size files are compared by SHA-256."
               className={`rounded-full px-3 py-1 text-xs ${mode === 'content' ? 'border border-sky-500 bg-sky-500 text-white' : 'border border-transparent'}`}>Verify contents</button>
             <button onClick={() => setMode('quick')} title="Also treats files with the same size and modified date as identical without reading them. Faster, but can miss edits that kept the date."
               className={`rounded-full px-3 py-1 text-xs ${mode === 'quick' ? 'border border-sky-500 bg-sky-500 text-white' : 'border border-transparent'}`}>Quick: size + date</button>
           </div>
+          )}
+          <button onClick={() => setOptionsOpen((v) => !v)} aria-expanded={optionsOpen}
+            className={`flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs ${optionsOpen ? 'border-sky-500 bg-sky-500 text-white' : 'border-zinc-300 dark:border-zinc-700'}`}>
+            <Settings2 size={13} /> Options
+          </button>
           {progress && !result && (
             <span className="flex items-center gap-2 text-xs text-zinc-500"><Loader2 size={13} className="animate-spin" /> Comparing… {progress.done.toLocaleString()} / {progress.total.toLocaleString()}</span>
           )}
           {compareError && <span className="text-xs text-red-600 dark:text-red-400">{compareError}</span>}
         </div>
-      )}
+        {optionsOpen && (
+          <div className="flex flex-col gap-2 rounded-xl border border-zinc-300 p-3 text-sm dark:border-zinc-700">
+            <label className="flex items-center gap-2" title="Reads every archive in a picked folder and compares its contents as a subfolder. Slower for big folders.">
+              <input type="checkbox" checked={settings.expandInFolders} onChange={(e) => setSettings((s) => ({ ...s, expandInFolders: e.target.checked }))} />
+              Open archives found inside folders
+            </label>
+            <label className="flex items-center gap-2" title="For example a .jar inside a .war. Up to 3 levels.">
+              <input type="checkbox" checked={settings.nested} onChange={(e) => setSettings((s) => ({ ...s, nested: e.target.checked }))} />
+              Open archives inside archives
+            </label>
+            <p className="text-xs text-zinc-500">The two archive options apply the next time a folder or archive is loaded.</p>
+            <label className="flex items-center gap-2" title="Files that disappeared on one side and appeared under another path with identical contents.">
+              <input type="checkbox" checked={settings.detectMoves} onChange={(e) => setSettings((s) => ({ ...s, detectMoves: e.target.checked }))} />
+              Detect moved and renamed files
+            </label>
+          </div>
+        )}
+      </>
 
       {result && (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            {(['all', 'changed', 'added', 'removed', 'same', 'unchecked'] as const).map((f) => (
+            {(['all', 'changed', 'added', 'removed', 'moved', 'same', 'unchecked'] as const).map((f) => (
               <button key={f} onClick={() => setFilter(f)} className={`rounded-full border px-3 py-1 text-xs capitalize ${filter === f ? 'border-sky-500 bg-sky-500 text-white' : 'border-zinc-300 dark:border-zinc-700'}`}>
                 {f === 'all' ? `All (${result.rows.length})` : `${f} (${counts[f]})`}
               </button>
@@ -190,7 +288,7 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
             </label>
           </div>
           <p className="text-xs text-zinc-500">
-            Read {result.stats.hashed} files ({formatBytes(result.stats.bytesRead)}) · {(result.stats.bySize + result.stats.byDate).toLocaleString()} decided without reading
+            Read {result.stats.hashed} files ({formatBytes(result.stats.bytesRead)}) · {(result.stats.bySize + result.stats.byDate).toLocaleString()} decided without reading{result.stats.moved > 0 ? ` · ${result.stats.moved} moved` : ''}
           </p>
           <div className="scroll-thin min-h-0 flex-1 overflow-auto rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900/60">
             <table className="w-full text-sm">
@@ -205,14 +303,14 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
                   const meta = STATUS_META[r.status]
                   const Icon = meta.icon
                   const openable = [r.left, r.right].some((e) => e && !e.binary && e.size <= TEXT_LIMIT)
-                  const statusTitle = r.error ? `Could not read: ${r.error}` : r.decidedBy ? DECIDED_BY_TITLE[r.decidedBy] : r.status === 'unchecked' ? 'Larger than 256 MB, not compared' : undefined
+                  const statusTitle = r.status === 'moved' && r.movedFrom ? `Same contents, moved from ${r.movedFrom}` : r.error ? `Could not read: ${r.error}` : r.decidedBy ? DECIDED_BY_TITLE[r.decidedBy] : r.status === 'unchecked' ? 'Larger than 256 MB, not compared' : undefined
                   return (
                     <tr key={r.path} onClick={() => openable && void openFile(r)}
                         className={`border-t border-zinc-100 dark:border-zinc-800 ${openable ? 'cursor-pointer hover:bg-zinc-50 dark:hover:bg-zinc-800/60' : ''}`}>
                       <td className={`px-3 py-2 ${meta.cls}`} title={statusTitle}><span className="flex items-center gap-1.5"><Icon size={14} />{meta.label}</span></td>
-                      <td className="px-3 py-2 font-mono text-[13px]">{r.path}</td>
-                      <td className="px-3 py-2 text-right tabular-nums text-zinc-500">{r.left ? formatBytes(r.left.size) : '—'}</td>
-                      <td className="px-3 py-2 text-right tabular-nums text-zinc-500">{r.right ? formatBytes(r.right.size) : '—'}</td>
+                      <td className="px-3 py-2 font-mono text-[13px]">{r.status === 'moved' && r.movedFrom ? <><span className="text-zinc-400">{r.movedFrom}</span> → {r.path}</> : r.path}</td>
+                      {sizeCell(r.left)}
+                      {sizeCell(r.right)}
                     </tr>
                   )
                 })}

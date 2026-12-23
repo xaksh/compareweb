@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { ArchiveError, DEFAULT_LIMITS, isArchiveName, readArchive, safeArchivePath } from './archive'
+import { currentOpener, repairName, setLibarchiveOpener, type LibarchiveOpener, type LibarchiveReader } from './libarchive'
 
 /** Raw single-entry ZIP whose headers may lie about sizes (what an attacker can do). */
 function rawZip(name: string, method: 0 | 8, data: Uint8Array, declaredSize: number): Uint8Array {
@@ -59,7 +60,7 @@ async function compress(data: Uint8Array, format: 'deflate-raw' | 'gzip'): Promi
   return out
 }
 
-interface ZipEntry { name: string; data: string; method?: 0 | 8; encrypted?: boolean }
+interface ZipEntry { name: string; data: string | Uint8Array; method?: 0 | 8; encrypted?: boolean }
 
 async function makeZip(entries: ZipEntry[]): Promise<Uint8Array> {
   const encoder = new TextEncoder()
@@ -68,7 +69,7 @@ async function makeZip(entries: ZipEntry[]): Promise<Uint8Array> {
   let offset = 0
   for (const entry of entries) {
     const nameBytes = encoder.encode(entry.name)
-    const raw = encoder.encode(entry.data)
+    const raw = typeof entry.data === 'string' ? encoder.encode(entry.data) : entry.data
     const method = entry.method ?? 0
     const stored = method === 8 ? await compress(raw, 'deflate-raw') : raw
     const local = new DataView(new ArrayBuffer(30))
@@ -145,6 +146,82 @@ function makeTar(entries: TarEntry[]): Uint8Array {
 }
 
 const toFile = (bytes: Uint8Array, name: string) => new File([bytes as BlobPart], name)
+
+async function makeZip64(entries: ZipEntry[], options: { hugeEntries?: boolean } = {}): Promise<Uint8Array> {
+  const encoder = new TextEncoder()
+  const locals: Uint8Array[] = []
+  const centrals: Uint8Array[] = []
+  let offset = 0
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name)
+    const raw = typeof entry.data === 'string' ? encoder.encode(entry.data) : entry.data
+    const method = entry.method ?? 0
+    const stored = method === 8 ? await compress(raw, 'deflate-raw') : raw
+    const local = new DataView(new ArrayBuffer(30))
+    local.setUint32(0, 0x04034b50, true)
+    local.setUint16(4, 20, true)
+    local.setUint16(8, method, true)
+    local.setUint32(14, stored.byteLength, true)
+    local.setUint32(18, raw.byteLength, true)
+    local.setUint16(26, nameBytes.byteLength, true)
+    locals.push(new Uint8Array(local.buffer), nameBytes, stored)
+    const extra = new DataView(new ArrayBuffer(28))
+    extra.setUint16(0, 0x0001, true); extra.setUint16(2, 24, true)
+    extra.setBigUint64(4, BigInt(raw.byteLength), true)
+    extra.setBigUint64(12, BigInt(stored.byteLength), true)
+    extra.setBigUint64(20, BigInt(offset), true)
+    const central = new DataView(new ArrayBuffer(46))
+    central.setUint32(0, 0x02014b50, true)
+    central.setUint16(4, 20, true); central.setUint16(6, 20, true); central.setUint16(10, method, true)
+    central.setUint32(20, 0xffffffff, true); central.setUint32(24, 0xffffffff, true)
+    central.setUint16(28, nameBytes.byteLength, true); central.setUint16(30, 28, true)
+    central.setUint32(42, 0xffffffff, true)
+    centrals.push(new Uint8Array(central.buffer), nameBytes, new Uint8Array(extra.buffer))
+    offset += 30 + nameBytes.byteLength + stored.byteLength
+  }
+  const cdOffset = offset
+  const cdSize = centrals.reduce((n, c) => n + c.byteLength, 0)
+  const zip64 = new DataView(new ArrayBuffer(56))
+  zip64.setUint32(0, 0x06064b50, true)
+  zip64.setBigUint64(4, 44n, true)
+  zip64.setBigUint64(24, options.hugeEntries ? (1n << 53n) : BigInt(entries.length), true)
+  zip64.setBigUint64(32, options.hugeEntries ? (1n << 53n) : BigInt(entries.length), true)
+  zip64.setBigUint64(40, BigInt(cdSize), true)
+  zip64.setBigUint64(48, BigInt(cdOffset), true)
+  const locator = new DataView(new ArrayBuffer(20))
+  locator.setUint32(0, 0x07064b50, true)
+  locator.setBigUint64(8, BigInt(cdOffset + cdSize), true)
+  locator.setUint32(16, 1, true)
+  const eocd = new DataView(new ArrayBuffer(22))
+  eocd.setUint32(0, 0x06054b50, true)
+  eocd.setUint16(8, 0xffff, true); eocd.setUint16(10, 0xffff, true)
+  eocd.setUint32(12, 0xffffffff, true); eocd.setUint32(16, 0xffffffff, true)
+  const parts = [...locals, ...centrals, new Uint8Array(zip64.buffer), new Uint8Array(locator.buffer), new Uint8Array(eocd.buffer)]
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0))
+  let pos = 0
+  for (const part of parts) { out.set(part, pos); pos += part.byteLength }
+  return out
+}
+
+function makeAr(members: { name: string; data: Uint8Array }[]): Uint8Array {
+  const encoder = new TextEncoder()
+  const parts: Uint8Array[] = [encoder.encode('!<arch>\n')]
+  for (const member of members) {
+    const header = new Uint8Array(60)
+    const fill = (text: string, start: number, width: number) => {
+      const bytes = encoder.encode(text).subarray(0, width)
+      header.set(bytes, start)
+      header.fill(0x20, start + bytes.byteLength, start + width)
+    }
+    fill(member.name, 0, 16)
+    fill('0', 16, 12); fill('0', 28, 6); fill('0', 34, 6); fill('100644', 40, 8)
+    fill(String(member.data.byteLength), 48, 10)
+    header[58] = 0x60; header[59] = 0x0a
+    parts.push(header, member.data)
+    if (member.data.byteLength % 2 === 1) parts.push(new Uint8Array([0x0a]))
+  }
+  return concat(...parts)
+}
 
 describe('readArchive', () => {
   it('reads stored and deflated zip entries with nested folders', async () => {
@@ -321,6 +398,118 @@ describe('readArchive hardening', () => {
   })
 })
 
+describe('archives part 2', () => {
+  it('reads ZIP64 archives', async () => {
+    const zip = await makeZip64([
+      { name: 'a.txt', data: 'hello' },
+      { name: 'b.txt', data: 'world', method: 8 },
+    ])
+    const result = await readArchive(toFile(zip, 'test.zip'))
+    expect(result.files.map((f) => f.path).sort()).toEqual(['a.txt', 'b.txt'])
+    expect(await result.files.find((f) => f.path === 'b.txt')!.file.text()).toBe('world')
+  })
+
+  it('rejects ZIP64 values beyond the safe integer range', async () => {
+    const zip = await makeZip64([{ name: 'a.txt', data: 'hello' }], { hugeEntries: true })
+    await expect(readArchive(toFile(zip, 'test.zip'))).rejects.toThrow('Archive is too large to open safely')
+  })
+
+  it('opens a standalone gz as one file', async () => {
+    const gz = await compress(new TextEncoder().encode('log line'), 'gzip')
+    const result = await readArchive(toFile(gz, 'app.log.gz'))
+    expect(result.files.map((f) => f.path)).toEqual(['app.log'])
+    expect(await result.files[0]!.file.text()).toBe('log line')
+  })
+
+  it('standalone gz obeys the size limit', async () => {
+    const gz = await compress(new Uint8Array(5 * 1024 * 1024), 'gzip')
+    await expect(readArchive(toFile(gz, 'big.bin.gz'), { ...DEFAULT_LIMITS, maxFileBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+  })
+
+  it('reads a deb package', async () => {
+    const control = await compress(makeTar([{ name: './control', data: 'Package: x\n' }]), 'gzip')
+    const deb = makeAr([
+      { name: 'debian-binary', data: new TextEncoder().encode('2.0\n') },
+      { name: 'control.tar.gz', data: control },
+      { name: 'data.tar', data: makeTar([{ name: './usr/bin/tool', data: '#!/bin/sh\n' }]) },
+    ])
+    const result = await readArchive(toFile(deb, 'pkg.deb'))
+    expect(result.files.map((f) => f.path).sort()).toEqual(['control/control', 'data/usr/bin/tool', 'debian-binary'])
+    expect(result.skipped).toEqual([])
+  })
+
+  it('skips deb members with unsupported compression', async () => {
+    const control = await compress(makeTar([{ name: './control', data: 'Package: x\n' }]), 'gzip')
+    const deb = makeAr([
+      { name: 'debian-binary', data: new TextEncoder().encode('2.0\n') },
+      { name: 'control.tar.gz', data: control },
+      { name: 'data.tar.lzma', data: new TextEncoder().encode('not lzma') },
+    ])
+    const result = await readArchive(toFile(deb, 'pkg.deb'))
+    expect(result.files.map((f) => f.path).sort()).toEqual(['control/control', 'debian-binary'])
+    expect(result.skipped).toEqual([{ path: 'data.tar.lzma', reason: 'unsupported compression (lzma)' }])
+  })
+
+  it('rejects a file that is not a deb', async () => {
+    await expect(readArchive(toFile(new TextEncoder().encode('hello'), 'pkg.deb'))).rejects.toThrow('Not a valid DEB package')
+  })
+
+  it('opens nested archives in place', async () => {
+    const inner = await makeZip([{ name: 'A.class', data: 'abc' }])
+    const outer = await makeZip([
+      { name: 'README.txt', data: 'hi' },
+      { name: 'lib/inner.jar', data: inner },
+    ])
+    const result = await readArchive(toFile(outer, 'outer.zip'))
+    expect(result.files.map((f) => f.path)).toContain('lib/inner.jar/A.class')
+    expect(result.files.map((f) => f.path)).not.toContain('lib/inner.jar')
+  })
+
+  it('stops nesting at maxDepth', async () => {
+    const innermost = await makeZip([{ name: 'leaf.txt', data: 'leaf' }])
+    const middle = await makeZip([{ name: 'mid.jar', data: innermost }])
+    const outer = await makeZip([
+      { name: 'README.txt', data: 'hi' },
+      { name: 'outer.jar', data: middle },
+    ])
+    const result = await readArchive(toFile(outer, 'outer.zip'), DEFAULT_LIMITS, { maxDepth: 2 })
+    expect(result.files.map((f) => f.path)).toContain('outer.jar/mid.jar')
+    expect(result.files.map((f) => f.path)).not.toContain('outer.jar/mid.jar/leaf.txt')
+  })
+
+  it('keeps an unreadable nested archive as a file', async () => {
+    const outer = await makeZip([
+      { name: 'broken.zip', data: 'garbage' },
+      { name: 'good.txt', data: 'ok' },
+    ])
+    const result = await readArchive(toFile(outer, 'outer.zip'))
+    expect(result.files.map((f) => f.path)).toContain('broken.zip')
+    expect(result.skipped).toEqual([{ path: 'broken.zip', reason: 'could not open nested archive: Not a valid ZIP file' }])
+  })
+
+  it('nested archives share one budget', async () => {
+    const inner = async () => makeZip([{ name: 'big.bin', data: 'x'.repeat(600 * 1024), method: 8 }])
+    const outer = await makeZip([
+      { name: 'a.zip', data: await inner() },
+      { name: 'b.zip', data: await inner() },
+    ])
+    await expect(readArchive(toFile(outer, 'outer.zip'), { ...DEFAULT_LIMITS, maxTotalBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+  })
+
+  it('nesting can be turned off', async () => {
+    const inner = await makeZip([{ name: 'A.class', data: 'abc' }])
+    const outer = await makeZip([
+      { name: 'README.txt', data: 'hi' },
+      { name: 'lib/inner.jar', data: inner },
+    ])
+    const result = await readArchive(toFile(outer, 'outer.zip'), DEFAULT_LIMITS, { nested: false })
+    expect(result.files.map((f) => f.path)).toContain('lib/inner.jar')
+    expect(result.files.map((f) => f.path)).not.toContain('lib/inner.jar/A.class')
+  })
+})
+
 describe('safeArchivePath', () => {
   it('safeArchivePath normalises and rejects unsafe paths', () => {
     expect(safeArchivePath('./src//a.txt')).toBe('src/a.txt')
@@ -345,9 +534,153 @@ describe('isArchiveName', () => {
     expect(isArchiveName('a.tar')).toBe(true)
     expect(isArchiveName('a.TAR.GZ')).toBe(true)
     expect(isArchiveName('a.tgz')).toBe(true)
-    expect(isArchiveName('a.gz')).toBe(false)
+    expect(isArchiveName('a.gz')).toBe(true)
+    expect(isArchiveName('a.tar.xz')).toBe(true)
+    expect(isArchiveName('a.txz')).toBe(true)
+    expect(isArchiveName('a.tar.zst')).toBe(true)
+    expect(isArchiveName('a.tbz2')).toBe(true)
+    expect(isArchiveName('a.xz')).toBe(true)
+    expect(isArchiveName('a.zst')).toBe(true)
+    expect(isArchiveName('a.bz2')).toBe(true)
+    expect(isArchiveName('a.7z')).toBe(true)
+    expect(isArchiveName('a.rar')).toBe(true)
     expect(isArchiveName('a.zipx')).toBe(false)
-    expect(isArchiveName('a.7z')).toBe(false)
     expect(isArchiveName('archive')).toBe(false)
   })
 })
+
+describe('review fixes (part 2)', () => {
+  it('keeps WEB-INF and META-INF as top folders', async () => {
+    const war = await makeZip([{ name: 'WEB-INF/web.xml', data: '<web-app/>' }, { name: 'WEB-INF/lib/a.txt', data: 'a' }])
+    const result = await readArchive(toFile(war, 'app.war'))
+    expect(result.root).toBeUndefined()
+    expect(result.files.map((f) => f.path).sort()).toEqual(['WEB-INF/lib/a.txt', 'WEB-INF/web.xml'])
+  })
+
+  it('allows archives with more than 20,000 entries by default', () => {
+    expect(DEFAULT_LIMITS.maxEntries).toBeGreaterThanOrEqual(100000)
+  })
+})
+
+describe('archives part 3: xz, zstd, bzip2, 7z, RAR', () => {
+  // Node's fs is loaded dynamically so the browser tsconfig needs no Node type definitions.
+  const nodeFs = import('node:fs' as string) as Promise<{ readFileSync(path: URL): Uint8Array }>
+  const fixture = async (name: string) =>
+    new File([(await nodeFs).readFileSync(new URL(`./__fixtures__/${name}`, import.meta.url)) as BlobPart], name)
+
+  beforeAll(async () => {
+    setLibarchiveOpener(async (file) => {
+      const mod = (await import('libarchive.js/dist/libarchive-node.mjs' as string)) as {
+        Archive: { open(f: File): Promise<unknown> }
+      }
+      return (await mod.Archive.open(file)) as LibarchiveReader
+    })
+  })
+
+  it('reads tar.xz, tar.zst and tar.bz2', async () => {
+    for (const name of ['tree.tar.xz', 'tree.tar.zst', 'tree.tar.bz2']) {
+      const result = await readArchive(await fixture(name))
+      expect(result.root).toBe('pkg-1.0')
+      expect(result.files.map((f) => f.path).sort()).toEqual(['README.txt', 'src/main.c', 'src/日本.txt'])
+      expect(await result.files.find((f) => f.path === 'src/日本.txt')!.file.text()).toBe('unicode\n')
+    }
+  })
+
+  it('opens standalone xz, zst and bz2 files', async () => {
+    for (const name of ['note.txt.xz', 'note.txt.zst', 'note.txt.bz2']) {
+      const result = await readArchive(await fixture(name))
+      expect(result.files.map((f) => f.path)).toEqual(['note.txt'])
+      expect(await result.files[0]!.file.text()).toBe('note line\n')
+    }
+  })
+
+  it('stops xz, zstd and bzip2 bombs at the size limit', async () => {
+    for (const name of ['zeros-50mb.xz', 'zeros-50mb.zst', 'zeros-50mb.bz2']) {
+      await expect(readArchive(await fixture(name), { ...DEFAULT_LIMITS, maxFileBytes: 1024 * 1024 }))
+        .rejects.toThrow('Archive is too large to open safely')
+    }
+  })
+
+  it('reads deb packages compressed with xz and zstd', async () => {
+    for (const name of ['tool-xz.deb', 'tool-zst.deb']) {
+      const result = await readArchive(await fixture(name))
+      expect(result.files.map((f) => f.path).sort()).toEqual(['control/control', 'data/usr/bin/tool', 'debian-binary'])
+    }
+  })
+
+  it('reads 7z archives', async () => {
+    const result = await readArchive(await fixture('tree.7z'), DEFAULT_LIMITS, {})
+    expect(result.root).toBe('pkg-1.0')
+    const paths = result.files.map((f) => f.path)
+    expect(paths).toContain('README.txt')
+    expect(paths).toContain('src/main.c')
+    expect(paths).toContain('src/日本.txt')
+    expect(await result.files.find((f) => f.path === 'README.txt')!.file.text()).toBe('hello\n')
+    expect(await result.files.find((f) => f.path === 'src/main.c')!.file.text()).toBe('int main(){return 0;}\n')
+  }, 30000)
+
+  it('reads RAR 5 and RAR 4 archives', async () => {
+    for (const name of ['tree.rar', 'tree-rar4.rar']) {
+      const result = await readArchive(await fixture(name))
+      const paths = result.files.map((f) => f.path)
+      expect(paths).toContain('README.txt')
+      expect(paths).toContain('src/main.c')
+      expect(await result.files.find((f) => f.path === 'README.txt')!.file.text()).toBe('hello\n')
+      expect(await result.files.find((f) => f.path === 'src/main.c')!.file.text()).toBe('int main(){return 0;}\n')
+      // Known libarchive.js limitation: its RAR reader cannot convert non-Latin names in WebAssembly
+      // (no iconv), so 'src/日本.txt' arrives with a placeholder name. The file and contents still arrive.
+      const other = result.files.find((f) => f.path.startsWith('src/') && f.path !== 'src/main.c')
+      expect(other && (await other.file.text())).toBe('unicode\n')
+    }
+  }, 30000)
+
+  it('rejects encrypted 7z archives', async () => {
+    await expect(readArchive(await fixture('encrypted.7z'))).rejects.toThrow('Encrypted archives are not supported')
+  }, 30000)
+
+  it('stops a 7z bomb before extracting', async () => {
+    await expect(readArchive(await fixture('zeros-50mb.7z'), { ...DEFAULT_LIMITS, maxTotalBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+  }, 30000)
+
+  it('repairName fixes UTF-8 names decoded as Latin-1', () => {
+    expect(repairName('pkg/æ\u0097¥æ\u009c¬.txt')).toBe('pkg/日本.txt')
+    expect(repairName('plain.txt')).toBe('plain.txt')
+    expect(repairName('café')).toBe('café')
+  })
+})
+
+describe('libarchive pre-checks (review)', () => {
+  const fake = (sizes: number[]) => {
+    const calls = { extract: 0, close: 0 }
+    const reader: LibarchiveReader = {
+      hasEncryptedData: async () => false,
+      getFilesArray: async () => sizes.map((size, i) => ({ path: 'd/', file: { name: `f${i}.bin`, size } })),
+      extractFiles: async () => { calls.extract++ },
+      close: async () => { calls.close++ },
+    }
+    return { reader, calls }
+  }
+  afterAll(() => setLibarchiveOpener(realOpener!))
+  let realOpener: LibarchiveOpener | undefined
+
+  it('refuses a 7z whose declared sizes exceed the budget before extracting', async () => {
+    const { reader, calls } = fake([600 * 1024, 600 * 1024])
+    realOpener ??= currentOpener()
+    setLibarchiveOpener(async () => reader)
+    await expect(readArchive(new File(['x'], 'big.7z'), { ...DEFAULT_LIMITS, maxTotalBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+    expect(calls.extract).toBe(0)
+    expect(calls.close).toBe(1)
+  })
+
+  it('refuses a 7z with one file over the per-file limit before extracting', async () => {
+    const { reader, calls } = fake([10, 5 * 1024 * 1024])
+    realOpener ??= currentOpener()
+    setLibarchiveOpener(async () => reader)
+    await expect(readArchive(new File(['x'], 'one-big.7z'), { ...DEFAULT_LIMITS, maxFileBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+    expect(calls.extract).toBe(0)
+  })
+})
+

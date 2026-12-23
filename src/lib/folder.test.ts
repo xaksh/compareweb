@@ -77,10 +77,10 @@ describe('compareFolders', () => {
     expect(byPath.get('c.txt')).toMatchObject({ status: 'changed', decidedBy: 'content' })
     expect(byPath.get('only-left.txt')).toMatchObject({ status: 'removed', decidedBy: null })
     expect(byPath.get('only-right.txt')).toMatchObject({ status: 'added', decidedBy: null })
-    expect(calls).toBe(4)
+    expect(calls).toBe(6)
     expect(result.stats.bySize).toBe(1)
-    expect(result.stats.hashed).toBe(4)
-    expect(result.stats.bytesRead).toBe(5 + 5 + 3 + 3)
+    expect(result.stats.hashed).toBe(6)
+    expect(result.stats.bytesRead).toBe(5 + 5 + 3 + 3 + 1 + 1)
   })
 
   it('compareFolders quick mode skips equal size and date', async () => {
@@ -145,6 +145,56 @@ describe('compareFolders', () => {
       'content',
       { signal: controller.signal },
     )).rejects.toBeInstanceOf(DOMException)
+  })
+})
+
+describe('move detection', () => {
+  it('detects a moved file by content', async () => {
+    const left = scan({ 'old/a.txt': ['hello', 1], 'keep.txt': ['same', 1] })
+    const right = scan({ 'new/a.txt': ['hello', 2], 'keep.txt': ['same', 2] })
+    const result = await compareFolders(left, right, 'content')
+    expect(result.rows.map((r) => r.path)).toEqual(['keep.txt', 'new/a.txt'])
+    expect(result.rows.find((r) => r.path === 'new/a.txt')).toMatchObject({
+      status: 'moved', decidedBy: 'content', movedFrom: 'old/a.txt',
+    })
+    expect(result.rows.find((r) => r.path === 'new/a.txt')!.left!.path).toBe('old/a.txt')
+    expect(result.stats.moved).toBe(1)
+  })
+
+  it('pairs multiple identical moves one-to-one', async () => {
+    const left = scan({ 'a.txt': ['same', 1], 'b.txt': ['same', 1], 'c.txt': ['same', 1] })
+    const right = scan({ 'x.txt': ['same', 2], 'y.txt': ['same', 2] })
+    const result = await compareFolders(left, right, 'content')
+    const moved = result.rows.filter((r) => r.status === 'moved')
+    expect(moved).toHaveLength(2)
+    expect(moved.map((r) => [r.movedFrom, r.path])).toEqual([['a.txt', 'x.txt'], ['b.txt', 'y.txt']])
+    expect(result.rows.find((r) => r.path === 'c.txt')!.status).toBe('removed')
+    expect(result.stats.moved).toBe(2)
+  })
+
+  it('does not pair files with different content', async () => {
+    const left = scan({ 'old.txt': ['aaaa', 1] })
+    const right = scan({ 'new.txt': ['bbbb', 2] })
+    const result = await compareFolders(left, right, 'content')
+    expect(result.rows.map((r) => r.status).sort()).toEqual(['added', 'removed'])
+    expect(result.stats.moved).toBe(0)
+  })
+
+  it('move detection can be turned off', async () => {
+    const left = scan({ 'old.txt': ['hello', 1] })
+    const right = scan({ 'new.txt': ['hello', 2] })
+    const result = await compareFolders(left, right, 'content', { detectMoves: false })
+    expect(result.rows.map((r) => r.status).sort()).toEqual(['added', 'removed'])
+    expect(result.stats.moved).toBe(0)
+  })
+
+  it('move detection ignores empty files', async () => {
+    const left = scan({ 'old.txt': ['', 1] })
+    const right = scan({ 'new.txt': ['', 2] })
+    const result = await compareFolders(left, right, 'content')
+    expect(result.rows.map((r) => r.status).sort()).toEqual(['added', 'removed'])
+    expect(result.stats.moved).toBe(0)
+    expect(result.stats.hashed).toBe(0)
   })
 })
 
