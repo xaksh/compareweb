@@ -15,7 +15,10 @@ the browser. No backend, no uploads — files never leave your machine.
   bz2), 7z, RAR, .deb, standalone .gz/.xz/.zst/.bz2 and nested archives,
   including archives inside picked
   folders, can be opened as folders (read-only, in the browser), and files can
-  be saved out of a folder or archive. Decoders for xz, zstd, 7z and RAR are
+  be saved out of a folder or archive. Archives up to 512 MB open by default. Bigger ones (up to
+  2 GB) can be opened after a warning, when the device reports enough memory; otherwise
+  CompareWeb suggests unpacking and comparing the folders. Decompression bombs (overlapping
+  ZIP entries, or data that expands far more than real files do) are refused. Decoders for xz, zstd, 7z and RAR are
   only downloaded when such an archive is opened. Moved/renamed files are detected by
   identical contents. Files are only read
   when needed (different sizes are detected without reading; optional quick

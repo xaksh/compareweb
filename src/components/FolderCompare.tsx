@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, File, FileDiff, Plus, Minus, Equal, Search, Loader2, AlertTriangle, Settings2, MoveRight, Download } from 'lucide-react'
 import { formatBytes } from '../lib/diff'
 import { entriesFromDataTransfer, fromDroppedEntries, fromInputFiles, type RelFile } from '../lib/files'
-import { ARCHIVE_EXTENSIONS, ArchiveError, DEFAULT_LIMITS, isArchiveName, readArchive } from '../lib/archive'
+import { ARCHIVE_EXTENSIONS, ArchiveError, LIMIT_PRESETS, PRESET_ORDER, isArchiveName, largerPresets, readArchive, type ArchiveErrorCode, type LimitPreset } from '../lib/archive'
+import { deviceMemoryBytes, formatMemory, presetFits, safeArchiveBytes } from '../lib/device'
 import { compareFolders, readText, scanFiles, TEXT_LIMIT, type CompareMode, type CompareResult, type FileStatus, type FolderEntry } from '../lib/folder'
 
 const STATUS_META: Record<FileStatus, { label: string; icon: typeof Equal; cls: string }> = {
@@ -20,8 +21,9 @@ const DECIDED_BY_TITLE: Record<string, string> = {
   content: 'Compared by SHA-256',
 }
 
-export interface ArchiveSettings { expandInFolders: boolean; nested: boolean; detectMoves: boolean }
-const DEFAULT_ARCHIVE_SETTINGS: ArchiveSettings = { expandInFolders: false, nested: true, detectMoves: true }
+export interface ArchiveSettings { expandInFolders: boolean; nested: boolean; detectMoves: boolean; limitPreset: LimitPreset }
+type LimitPrompt = { file: File; used: LimitPreset; code: ArchiveErrorCode | 'device' }
+const DEFAULT_ARCHIVE_SETTINGS: ArchiveSettings = { expandInFolders: false, nested: true, detectMoves: true, limitPreset: 'standard' }
 const ARCHIVE_SETTINGS_KEY = 'compareweb.archiveSettings'
 
 function loadArchiveSettings(): ArchiveSettings {
@@ -33,6 +35,7 @@ function loadArchiveSettings(): ArchiveSettings {
         expandInFolders: typeof p.expandInFolders === 'boolean' ? p.expandInFolders : DEFAULT_ARCHIVE_SETTINGS.expandInFolders,
         nested: typeof p.nested === 'boolean' ? p.nested : DEFAULT_ARCHIVE_SETTINGS.nested,
         detectMoves: typeof p.detectMoves === 'boolean' ? p.detectMoves : DEFAULT_ARCHIVE_SETTINGS.detectMoves,
+        limitPreset: PRESET_ORDER.includes(p.limitPreset as LimitPreset) ? (p.limitPreset as LimitPreset) : DEFAULT_ARCHIVE_SETTINGS.limitPreset,
       }
     }
   } catch { /* fall back to defaults */ }
@@ -62,6 +65,17 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
   const [rightSource, setRightSource] = useState<{ label: string; skipped: { path: string; reason: string }[] } | null>(null)
   const [leftError, setLeftError] = useState<string | null>(null)
   const [rightError, setRightError] = useState<string | null>(null)
+  const [leftLimitPrompt, setLeftLimitPrompt] = useState<LimitPrompt | null>(null)
+  const [rightLimitPrompt, setRightLimitPrompt] = useState<LimitPrompt | null>(null)
+  const [leftArchiveReload, setLeftArchiveReload] = useState<{ file: File; used: LimitPreset } | null>(null)
+  const [rightArchiveReload, setRightArchiveReload] = useState<{ file: File; used: LimitPreset } | null>(null)
+
+  const setLimitPrompt = useCallback((side: 'left' | 'right', prompt: LimitPrompt | null) => {
+    if (side === 'left') setLeftLimitPrompt(prompt); else setRightLimitPrompt(prompt)
+  }, [])
+  const setArchiveReload = useCallback((side: 'left' | 'right', reload: { file: File; used: LimitPreset } | null) => {
+    if (side === 'left') setLeftArchiveReload(reload); else setRightArchiveReload(reload)
+  }, [])
 
   const setSource = useCallback((side: 'left' | 'right', source: { label: string; skipped: { path: string; reason: string }[] } | null) => {
     if (side === 'left') setLeftSource(source); else setRightSource(source)
@@ -70,9 +84,15 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     if (side === 'left') setLeftError(message); else setRightError(message)
   }, [])
 
+  const memory = useMemo(() => deviceMemoryBytes(), [])
+  const safeBytes = useMemo(() => safeArchiveBytes(deviceMemoryBytes()), [])
+  const effectiveLimitPreset = presetFits(settings.limitPreset, safeBytes) ? settings.limitPreset : 'standard'
+
   const load = useCallback(async (side: 'left' | 'right', source: RelFile[] | Promise<RelFile[]>) => {
     setBusy(side)
     setArchiveError(side, null)
+    setLimitPrompt(side, null)
+    setArchiveReload(side, null)
     try {
       const files = await source
       if (!files.length) return
@@ -84,7 +104,7 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
         for (const item of files) {
           if (!isArchiveName(item.file.name)) { expanded.push(item); continue }
           try {
-            const result = await readArchive(item.file, DEFAULT_LIMITS, { nested: settings.nested })
+            const result = await readArchive(item.file, LIMIT_PRESETS[effectiveLimitPreset].limits, { nested: settings.nested })
             for (const inner of result.files) {
               const path = `${item.path}/${inner.path}`
               archiveInnerPaths.add(path)
@@ -102,13 +122,20 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
       setSource(side, { label: `${map.size} files loaded`, skipped })
       if (side === 'left') setLeftMap(map); else setRightMap(map)
     } finally { setBusy(null) }
-  }, [setArchiveError, setSource, settings.expandInFolders, settings.nested])
+  }, [setArchiveError, setArchiveReload, setLimitPrompt, setSource, settings.expandInFolders, effectiveLimitPreset, settings.nested])
 
-  const loadArchive = useCallback(async (side: 'left' | 'right', file: File) => {
+  const loadArchive = useCallback(async (side: 'left' | 'right', file: File, preset?: LimitPreset) => {
+    const used = preset ?? effectiveLimitPreset
     setBusy(side)
     setArchiveError(side, null)
+    setLimitPrompt(side, null)
+    setArchiveReload(side, null)
     try {
-      const result = await readArchive(file, DEFAULT_LIMITS, { nested: settings.nested })
+      if (file.size > safeBytes) {
+        setLimitPrompt(side, { file, used, code: 'device' })
+        return
+      }
+      const result = await readArchive(file, LIMIT_PRESETS[used].limits, { nested: settings.nested })
       if (!result.files.length) {
         // Keep whatever this side showed before; an empty archive is not a useful comparison.
         setArchiveError(side, result.skipped.length ? `No readable files (${result.skipped.length} skipped)` : 'This archive has no files')
@@ -117,10 +144,19 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
       const map = scanFiles(result.files, { trustDates: false })
       if (side === 'left') setLeftMap(map); else setRightMap(map)
       setSource(side, { label: `${file.name} · ${result.files.length} files`, skipped: result.skipped })
+      if (result.skipped.some((s) => s.reason === 'too large') && largerPresets(used).some((p) => presetFits(p, safeBytes))) {
+        setArchiveReload(side, { file, used })
+      }
     } catch (err) {
-      setArchiveError(side, err instanceof ArchiveError ? err.message : 'Could not open this archive')
+      if (err instanceof ArchiveError && err.code === 'bomb') {
+        setArchiveError(side, `${file.name} looks like a decompression bomb (it expands far more than real files do), so it was not opened. If you trust it, unpack it on your computer and compare the folders instead.`)
+      } else if (err instanceof ArchiveError && (err.code === 'too-large' || err.code === 'too-many-entries')) {
+        setLimitPrompt(side, { file, used, code: err.code })
+      } else {
+        setArchiveError(side, err instanceof ArchiveError ? err.message : 'Could not open this archive')
+      }
     } finally { setBusy(null) }
-  }, [setArchiveError, setSource, settings.nested])
+  }, [setArchiveError, setArchiveReload, setLimitPrompt, setSource, effectiveLimitPreset, settings.nested, safeBytes])
 
   useEffect(() => {
     if (!leftMap || !rightMap) return
@@ -161,6 +197,10 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
   const dropZone = (side: 'left' | 'right', title: string, map: Map<string, FolderEntry> | null) => {
     const source = side === 'left' ? leftSource : rightSource
     const error = side === 'left' ? leftError : rightError
+    const limitPrompt = side === 'left' ? leftLimitPrompt : rightLimitPrompt
+    const archiveReload = side === 'left' ? leftArchiveReload : rightArchiveReload
+    const reloadPreset = archiveReload ? largerPresets(archiveReload.used).find((p) => presetFits(p, safeBytes)) : undefined
+    const fittingPresets = limitPrompt ? largerPresets(limitPrompt.used).filter((p) => presetFits(p, safeBytes)) : []
     const status = source
       ? `${source.label}${source.skipped.length ? ` · ${source.skipped.length} skipped` : ''}`
       : map ? `${map.size} files loaded` : 'Click or drop a folder or archive'
@@ -183,6 +223,33 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
       </button>
       <button onClick={() => (side === 'left' ? leftArchiveInput : rightArchiveInput).current?.click()}
         className="self-center text-xs text-sky-600 hover:text-sky-500 dark:text-sky-400 dark:hover:text-sky-300">Open archive…</button>
+      {reloadPreset && archiveReload && (
+        <button onClick={() => void loadArchive(side, archiveReload.file, reloadPreset)}
+          className="self-center text-xs text-sky-600 hover:text-sky-500 dark:text-sky-400 dark:hover:text-sky-300">Reload with a higher limit</button>
+      )}
+      {limitPrompt && (limitPrompt.code === 'device' || fittingPresets.length === 0 ? (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+          <p>{`${limitPrompt.file.name} is too big to open in the browser on this device${memory ? ` (about ${formatMemory(memory)} of memory reported)` : ''}.`}</p>
+          <p>Unpack it on your computer, then compare the unpacked folders here. Folders are read one file at a time, so they are not limited by memory the same way.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button onClick={() => setLimitPrompt(side, null)} className="rounded border border-amber-400 px-2 py-1 hover:bg-amber-100 dark:border-amber-600 dark:hover:bg-amber-900/40">Close</button>
+          </div>
+        </div>
+      ) : (
+        <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+          <p>{limitPrompt.code === 'too-many-entries'
+            ? `${limitPrompt.file.name} has more files than the current limit (${LIMIT_PRESETS[limitPrompt.used].label}) allows.`
+            : `${limitPrompt.file.name} is larger than the current limit (${LIMIT_PRESETS[limitPrompt.used].label}).`}</p>
+          <p>Bigger archives can be slow, and the tab may run out of memory.</p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {fittingPresets.map((preset) => (
+              <button key={preset} onClick={() => void loadArchive(side, limitPrompt.file, preset)}
+                className="rounded border border-amber-400 px-2 py-1 hover:bg-amber-100 dark:border-amber-600 dark:hover:bg-amber-900/40">Open with {LIMIT_PRESETS[preset].label}</button>
+            ))}
+            <button onClick={() => setLimitPrompt(side, null)} className="rounded border border-amber-400 px-2 py-1 hover:bg-amber-100 dark:border-amber-600 dark:hover:bg-amber-900/40">Cancel</button>
+          </div>
+        </div>
+      ))}
       {error && <p className="text-center text-xs text-red-600 dark:text-red-400">{error}</p>}
     </div>
     )
@@ -264,6 +331,16 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
             <label className="flex items-center gap-2" title="For example a .jar inside a .war. Up to 3 levels.">
               <input type="checkbox" checked={settings.nested} onChange={(e) => setSettings((s) => ({ ...s, nested: e.target.checked }))} />
               Open archives inside archives
+            </label>
+            <label className="flex flex-col gap-1">
+              Archive size limit
+              <select value={effectiveLimitPreset} onChange={(e) => { if (PRESET_ORDER.includes(e.target.value as LimitPreset)) setSettings((s) => ({ ...s, limitPreset: e.target.value as LimitPreset })) }} className="rounded-lg border border-zinc-300 bg-transparent px-2 py-1 dark:border-zinc-700">
+                {PRESET_ORDER.map((preset) => (
+                  <option key={preset} value={preset} disabled={!presetFits(preset, safeBytes)}>{presetFits(preset, safeBytes) ? LIMIT_PRESETS[preset].label : `${LIMIT_PRESETS[preset].label} — too big for this device`}</option>
+                ))}
+              </select>
+              <span className="text-xs text-zinc-500">Archives are opened in memory. Bigger limits allow bigger archives, but they can be slow, and the tab can crash if your device runs out of memory.</span>
+              {memory !== null && <span className="text-xs text-zinc-500">This device reports about {formatMemory(memory)} of memory.</span>}
             </label>
             <p className="text-xs text-zinc-500">The two archive options apply the next time a folder or archive is loaded.</p>
             <label className="flex items-center gap-2" title="Files that disappeared on one side and appeared under another path with identical contents.">
