@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft, ArrowLeftRight, ArrowRight, Check, ChevronDown, Columns2, Copy, Download, Eraser, FileUp, GitCompareArrows,
-  Keyboard, Layers, Moon, Search, Sun, Trash2, X,
+  Keyboard, Layers, Lightbulb, Moon, Search, Sun, Trash2, X,
 } from 'lucide-react'
 import { computeDiff, defaultDiffOptions, languageFromName, splitLines, unifiedPatch, type DiffOptions, type DiffRow } from './lib/diff'
 import { applyGroup } from './lib/merge'
@@ -141,6 +141,7 @@ export default function App() {
               {SAMPLES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
             </select>
           </label>
+          <a href="https://github.com/xaksh/compareweb/issues/new/choose" target="_blank" rel="noopener noreferrer" className={btn} title="Suggest a feature or report a bug on GitHub"><Lightbulb size={14} /> Suggest a feature</a>
           <button onClick={() => setShowHelp((v) => !v)} className={btn} title="Keyboard shortcuts"><Keyboard size={14} /> Shortcuts</button>
           <button onClick={() => setDark((d) => !d)} className={btn} title="Toggle theme">{dark ? <Sun size={14} /> : <Moon size={14} />} {dark ? 'Light' : 'Dark'}</button>
         </div>
