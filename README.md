@@ -1,0 +1,49 @@
+# CompareWeb
+
+A modern, lightweight diff / merge / folder-compare tool that runs entirely in
+the browser. No backend, no uploads — files never leave your machine.
+
+## Features
+
+- **Text compare** — side-by-side or unified view, synchronized scrolling,
+  line numbers, word-level highlighting on changed lines, syntax highlighting.
+- **Merge** — take any change block from one side into the other, then download.
+- **Folders** — compare two directories, hash-matched with SHA-256, filter by
+  status, click a file to diff it.
+- **Options** — ignore whitespace / case / blank lines, context filtering,
+  row dimming by search, change navigation (`Alt+↑` / `Alt+↓`), unified patch export.
+- Dark/light themes, session restore, sample inputs.
+
+## Run with Docker (recommended — host stays untouched)
+
+```sh
+docker compose up -d --build   # http://localhost:8080
+docker compose down
+```
+
+Override the port: `COMPAREWEB_PORT=9000 docker compose up -d`
+
+## Development (optional, host)
+
+```sh
+npm ci
+npm run dev        # http://localhost:5173
+npm test           # diff-engine unit tests
+npm run build
+```
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/lib/diff.ts` | Myers line diff (`diff` package), word-level pairing, options, patch export, hashing |
+| `src/lib/highlight.ts` | highlight.js (common languages only) with a line cache |
+| `src/components/DiffTable.tsx` | Split/unified rendering, sync scroll, change navigation |
+| `src/components/FolderCompare.tsx` | Directory loading, SHA-256 comparison, status table |
+| `src/App.tsx` | Modes, toolbar, merge actions, persistence |
+
+## Notes
+
+- Multi-line syntax constructs (block comments, template strings) are
+  highlighted per line — an accepted trade-off for a lightweight client.
+- Files up to 2 MB are content-hashed; larger/binary files are listed by size.

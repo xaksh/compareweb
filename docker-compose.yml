@@ -1,0 +1,18 @@
+services:
+  compareweb:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: compareweb:latest
+    container_name: compareweb
+    ports:
+      - "${COMPAREWEB_PORT:-8080}:80"
+    restart: unless-stopped
+    # Read-only root filesystem: the app is fully static.
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /var/cache/nginx
+      - /var/run
+    security_opt:
+      - no-new-privileges:true
