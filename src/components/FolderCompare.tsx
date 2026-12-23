@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from 'react'
 import { FolderOpen, File, FileDiff, Plus, Minus, Equal, Search, Loader2, AlertTriangle } from 'lucide-react'
 import { formatBytes, hashText, isBinaryName } from '../lib/diff'
 import { entriesFromDataTransfer, fromDroppedEntries, fromInputFiles, type RelFile } from '../lib/files'
+import { ArchiveError, isArchiveName, readArchive } from '../lib/archive'
 
 export interface FolderEntry { path: string; size: number; text: string | null; hash: string; binary: boolean }
 
@@ -59,16 +60,49 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
   const [filter, setFilter] = useState<'all' | FileStatus>('all')
   const leftInput = useRef<HTMLInputElement>(null)
   const rightInput = useRef<HTMLInputElement>(null)
+  const leftArchiveInput = useRef<HTMLInputElement>(null)
+  const rightArchiveInput = useRef<HTMLInputElement>(null)
+  const [leftSource, setLeftSource] = useState<{ label: string; skipped: { path: string; reason: string }[] } | null>(null)
+  const [rightSource, setRightSource] = useState<{ label: string; skipped: { path: string; reason: string }[] } | null>(null)
+  const [leftError, setLeftError] = useState<string | null>(null)
+  const [rightError, setRightError] = useState<string | null>(null)
+
+  const setSource = useCallback((side: 'left' | 'right', source: { label: string; skipped: { path: string; reason: string }[] } | null) => {
+    if (side === 'left') setLeftSource(source); else setRightSource(source)
+  }, [])
+  const setArchiveError = useCallback((side: 'left' | 'right', message: string | null) => {
+    if (side === 'left') setLeftError(message); else setRightError(message)
+  }, [])
 
   const load = useCallback(async (side: 'left' | 'right', source: RelFile[] | Promise<RelFile[]>) => {
     setBusy(side)
+    setArchiveError(side, null)
     try {
       const files = await source
       if (!files.length) return
       const map = await readDirectory(files)
+      setSource(side, { label: `${map.size} files loaded`, skipped: [] })
       if (side === 'left') setLeftMap(map); else setRightMap(map)
     } finally { setBusy(null) }
-  }, [])
+  }, [setArchiveError, setSource])
+
+  const loadArchive = useCallback(async (side: 'left' | 'right', file: File) => {
+    setBusy(side)
+    setArchiveError(side, null)
+    try {
+      const result = await readArchive(file)
+      if (!result.files.length) {
+        // Keep whatever this side showed before; an empty archive is not a useful comparison.
+        setArchiveError(side, result.skipped.length ? `No readable files (${result.skipped.length} skipped)` : 'This archive has no files')
+        return
+      }
+      const map = await readDirectory(result.files)
+      if (side === 'left') setLeftMap(map); else setRightMap(map)
+      setSource(side, { label: `${file.name} · ${result.files.length} files`, skipped: result.skipped })
+    } catch (err) {
+      setArchiveError(side, err instanceof ArchiveError ? err.message : 'Could not open this archive')
+    } finally { setBusy(null) }
+  }, [setArchiveError, setSource])
 
   const comparison = useMemo(() => (leftMap && rightMap ? compareFolders(leftMap, rightMap) : null), [leftMap, rightMap])
   const counts = useMemo(() => {
@@ -82,23 +116,42 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     (!query || r.path.toLowerCase().includes(query.toLowerCase())),
   ) ?? []
 
-  const dropZone = (side: 'left' | 'right', title: string, map: Map<string, FolderEntry> | null) => (
-    <button
-      onClick={() => (side === 'left' ? leftInput : rightInput).current?.click()}
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => { e.preventDefault(); void load(side, fromDroppedEntries(entriesFromDataTransfer(e.dataTransfer))) }}
-      className="flex h-32 w-full flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-zinc-300 bg-white text-sm text-zinc-500 transition hover:border-sky-500 hover:text-sky-600 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:border-sky-400"
-    >
-      {busy === side ? <Loader2 className="animate-spin" /> : <FolderOpen size={22} />}
-      <span className="font-medium">{title}</span>
-      <span>{map ? `${map.size} files loaded` : 'Click or drop a folder'}</span>
-    </button>
-  )
+  const dropZone = (side: 'left' | 'right', title: string, map: Map<string, FolderEntry> | null) => {
+    const source = side === 'left' ? leftSource : rightSource
+    const error = side === 'left' ? leftError : rightError
+    const status = source
+      ? `${source.label}${source.skipped.length ? ` · ${source.skipped.length} skipped` : ''}`
+      : map ? `${map.size} files loaded` : 'Click or drop a folder or archive'
+    return (
+    <div className="flex flex-col gap-2">
+      <button
+        onClick={() => (side === 'left' ? leftInput : rightInput).current?.click()}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={(e) => {
+          e.preventDefault()
+          const dropped = e.dataTransfer.files
+          if (dropped.length === 1 && isArchiveName(dropped[0]!.name)) void loadArchive(side, dropped[0]!)
+          else void load(side, fromDroppedEntries(entriesFromDataTransfer(e.dataTransfer)))
+        }}
+        className="flex h-32 w-full flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed border-zinc-300 bg-white text-sm text-zinc-500 transition hover:border-sky-500 hover:text-sky-600 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:border-sky-400"
+      >
+        {busy === side ? <Loader2 className="animate-spin" /> : <FolderOpen size={22} />}
+        <span className="font-medium">{title}</span>
+        <span title={source && source.skipped.length ? source.skipped.slice(0, 20).map((s) => `${s.path}: ${s.reason}`).join('\n') : undefined}>{status}</span>
+      </button>
+      <button onClick={() => (side === 'left' ? leftArchiveInput : rightArchiveInput).current?.click()}
+        className="self-center text-xs text-sky-600 hover:text-sky-500 dark:text-sky-400 dark:hover:text-sky-300">Open archive…</button>
+      {error && <p className="text-center text-xs text-red-600 dark:text-red-400">{error}</p>}
+    </div>
+    )
+  }
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-4">
       <input ref={leftInput} type="file" hidden multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(e) => e.target.files && void load('left', fromInputFiles(e.target.files))} />
       <input ref={rightInput} type="file" hidden multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(e) => e.target.files && void load('right', fromInputFiles(e.target.files))} />
+      <input ref={leftArchiveInput} type="file" hidden accept=".zip,.jar,.war,.ear,.tar,.tar.gz,.tgz" onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('left', f); e.target.value = '' }} />
+      <input ref={rightArchiveInput} type="file" hidden accept=".zip,.jar,.war,.ear,.tar,.tar.gz,.tgz" onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('right', f); e.target.value = '' }} />
       <div className="grid gap-4 md:grid-cols-2">
         {dropZone('left', 'Left folder', leftMap)}
         {dropZone('right', 'Right folder', rightMap)}

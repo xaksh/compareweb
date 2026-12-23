@@ -11,7 +11,8 @@ the browser. No backend, no uploads — files never leave your machine.
   line numbers, word-level highlighting on changed lines, syntax highlighting.
 - **Merge** — take any change block from one side into the other, then download.
 - **Folders** — compare two directories, hash-matched with SHA-256, filter by
-  status, click a file to diff it.
+  status, click a file to diff it. ZIP/JAR/WAR/EAR, TAR and TAR.GZ archives
+  can be opened as folders (read-only, in the browser).
 - **Options** — ignore whitespace / case / blank lines, context filtering,
   row dimming by search, change navigation (`Alt+↑` / `Alt+↓`), unified patch export.
 - Dark/light themes, session restore, sample inputs.
