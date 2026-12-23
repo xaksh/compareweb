@@ -1,6 +1,8 @@
 import type { RelFile } from './files'
+import { LimitExceeded, decompressBz2, decompressXz, decompressZstd } from './decoders'
+import { openWithLibarchive, repairName, type LibarchiveReader } from './libarchive'
 
-export const ARCHIVE_EXTENSIONS = ['.zip', '.jar', '.war', '.ear', '.tar', '.tar.gz', '.tgz', '.gz', '.deb']
+export const ARCHIVE_EXTENSIONS = ['.zip', '.jar', '.war', '.ear', '.tar', '.tar.gz', '.tgz', '.gz', '.deb', '.tar.xz', '.txz', '.tar.zst', '.tzst', '.tar.bz2', '.tbz2', '.tbz', '.xz', '.zst', '.bz2', '.7z', '.rar']
 
 export interface ReadOptions { nested?: boolean; maxDepth?: number }
 
@@ -126,6 +128,71 @@ async function decompress(data: Uint8Array, format: 'deflate-raw' | 'gzip', limi
   } catch (err) {
     if (err instanceof ArchiveError) throw err
     throw new ArchiveError('Archive is corrupted or unsupported')
+  }
+}
+
+async function decode(kind: 'gzip' | 'xz' | 'zstd' | 'bz2', data: Uint8Array, limit: number): Promise<Uint8Array> {
+  try {
+    if (kind === 'gzip') return await decompress(data, 'gzip', limit)
+    if (kind === 'xz') return await decompressXz(data, limit)
+    if (kind === 'zstd') return await decompressZstd(data, limit)
+    return await decompressBz2(data, limit)
+  } catch (err) {
+    if (err instanceof ArchiveError) throw err
+    if (err instanceof LimitExceeded) throw new ArchiveError('Archive is too large to open safely')
+    throw new ArchiveError('Archive is corrupted or unsupported')
+  }
+}
+
+async function readLibarchive(file: File, limits: ArchiveLimits, budget: Budget): Promise<ArchiveResult> {
+  let reader: LibarchiveReader
+  try {
+    reader = await openWithLibarchive(file)
+  } catch (err) {
+    if (err instanceof ArchiveError) throw err
+    throw new ArchiveError('Archive is corrupted or unsupported')
+  }
+  try {
+    if ((await reader.hasEncryptedData()) === true) throw new ArchiveError('Encrypted archives are not supported')
+    const listed = await reader.getFilesArray()
+    for (let i = 0; i < listed.length; i++) budgetEntry(budget, limits)
+    // libarchive extracts everything in one pass, so files over maxFileBytes would still be decompressed:
+    // count every declared size, and refuse before extracting anything.
+    let listedTotal = 0
+    for (const entry of listed) {
+      if (entry.file.size > limits.maxFileBytes) throw new ArchiveError('Archive is too large to open safely')
+      listedTotal += entry.file.size
+    }
+    if (budget.bytes + listedTotal > limits.maxTotalBytes) throw new ArchiveError('Archive is too large to open safely')
+    await reader.extractFiles()
+    const extracted = await reader.getFilesArray()
+    const out: ArchiveResult = { files: [], skipped: [] }
+    const seen = new Set<string>()
+    for (const entry of extracted) {
+      const raw = repairName(entry.path + entry.file.name)
+      const safe = safeArchivePath(raw)
+      if (safe === null) {
+        out.skipped.push({ path: raw, reason: 'unsafe path' })
+        continue
+      }
+      if (!(entry.file instanceof File)) {
+        out.skipped.push({ path: safe, reason: 'could not extract' })
+        continue
+      }
+      if (entry.file.size > limits.maxFileBytes) {
+        out.skipped.push({ path: safe, reason: 'too large' })
+        continue
+      }
+      if (budget.bytes + entry.file.size > limits.maxTotalBytes) throw new ArchiveError('Archive is too large to open safely')
+      budget.bytes += entry.file.size
+      addRelFile(out, seen, entry.file, safe)
+    }
+    return out
+  } catch (err) {
+    if (err instanceof ArchiveError) throw err
+    throw new ArchiveError('Archive is corrupted or unsupported')
+  } finally {
+    await reader.close().catch(() => undefined) // the worker may already be gone after extractFiles()
   }
 }
 
@@ -383,13 +450,17 @@ async function readDeb(bytes: Uint8Array, limits: ArchiveLimits, budget: Budget)
       }
       budget.bytes += data.byteLength
       addFile(out, seen, data, 'debian-binary')
-    } else if (name === 'control.tar' || name === 'control.tar.gz' || name === 'data.tar' || name === 'data.tar.gz') {
+    } else if (name === 'control.tar' || name === 'control.tar.gz' || name === 'control.tar.xz' || name === 'control.tar.zst' || name === 'control.tar.bz2' || name === 'data.tar' || name === 'data.tar.gz' || name === 'data.tar.xz' || name === 'data.tar.zst' || name === 'data.tar.bz2') {
       const prefix = name.startsWith('control.') ? 'control' : 'data'
-      const tarBytes = name.endsWith('.gz') ? await decompress(data, 'gzip', remaining(limits, budget)) : data
+      let tarBytes: Uint8Array = data
+      if (name.endsWith('.gz')) tarBytes = await decode('gzip', data, remaining(limits, budget))
+      else if (name.endsWith('.xz')) tarBytes = await decode('xz', data, remaining(limits, budget))
+      else if (name.endsWith('.zst')) tarBytes = await decode('zstd', data, remaining(limits, budget))
+      else if (name.endsWith('.bz2')) tarBytes = await decode('bz2', data, remaining(limits, budget))
       const inner = await readTar(tarBytes, limits, budget)
       for (const f of inner.files) addRelFile(out, seen, f.file, `${prefix}/${f.path}`)
       for (const s of inner.skipped) out.skipped.push({ path: `${prefix}/${s.path}`, reason: s.reason })
-    } else if ((name.startsWith('control.') || name.startsWith('data.')) && /\.(xz|zst|bz2|lzma)$/.test(name)) {
+    } else if ((name.startsWith('control.') || name.startsWith('data.')) && /\.lzma$/.test(name)) {
       out.skipped.push({ path: name, reason: `unsupported compression (${name.slice(name.lastIndexOf('.') + 1)})` })
     } else {
       out.skipped.push({ path: name, reason: 'unknown package member' })
@@ -451,22 +522,38 @@ async function readArchiveBytes(file: File, limits: ArchiveLimits, budget: Budge
   let result: ArchiveResult
   if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) {
     const compressed = new Uint8Array(await file.arrayBuffer())
-    const decompressed = await decompress(compressed, 'gzip', remaining(limits, budget))
+    const decompressed = await decode('gzip', compressed, remaining(limits, budget))
+    result = await readTar(decompressed, limits, budget)
+  } else if (lower.endsWith('.tar.xz') || lower.endsWith('.txz')) {
+    const compressed = new Uint8Array(await file.arrayBuffer())
+    const decompressed = await decode('xz', compressed, remaining(limits, budget))
+    result = await readTar(decompressed, limits, budget)
+  } else if (lower.endsWith('.tar.zst') || lower.endsWith('.tzst')) {
+    const compressed = new Uint8Array(await file.arrayBuffer())
+    const decompressed = await decode('zstd', compressed, remaining(limits, budget))
+    result = await readTar(decompressed, limits, budget)
+  } else if (lower.endsWith('.tar.bz2') || lower.endsWith('.tbz2') || lower.endsWith('.tbz')) {
+    const compressed = new Uint8Array(await file.arrayBuffer())
+    const decompressed = await decode('bz2', compressed, remaining(limits, budget))
     result = await readTar(decompressed, limits, budget)
   } else if (lower.endsWith('.tar')) {
     result = await readTar(new Uint8Array(await file.arrayBuffer()), limits, budget)
   } else if (['.zip', '.jar', '.war', '.ear'].some((ext) => lower.endsWith(ext))) {
     result = await readZip(new Uint8Array(await file.arrayBuffer()), limits, budget)
-  } else if (lower.endsWith('.gz')) {
+  } else if (lower.endsWith('.gz') || lower.endsWith('.xz') || lower.endsWith('.zst') || lower.endsWith('.bz2')) {
+    const kind = lower.endsWith('.gz') ? 'gzip' : lower.endsWith('.xz') ? 'xz' : lower.endsWith('.zst') ? 'zstd' : 'bz2'
+    const extLen = kind === 'gzip' ? 3 : kind === 'xz' ? 3 : kind === 'zstd' ? 4 : 4
     const limit = Math.min(limits.maxFileBytes, limits.maxTotalBytes - budget.bytes)
     if (limit < 0) throw new ArchiveError('Archive is too large to open safely')
-    const decompressed = await decompress(new Uint8Array(await file.arrayBuffer()), 'gzip', limit)
+    const decompressed = await decode(kind, new Uint8Array(await file.arrayBuffer()), limit)
     budgetEntry(budget, limits)
     budget.bytes += decompressed.byteLength
-    const name = file.name.slice(0, -3) || 'file'
+    const name = file.name.slice(0, -extLen) || 'file'
     result = { files: [toFile(decompressed, name)], skipped: [] }
   } else if (lower.endsWith('.deb')) {
     result = await readDeb(new Uint8Array(await file.arrayBuffer()), limits, budget)
+  } else if (lower.endsWith('.7z') || lower.endsWith('.rar')) {
+    result = await readLibarchive(file, limits, budget)
   } else {
     throw new ArchiveError('Unsupported archive type')
   }

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FolderOpen, File, FileDiff, Plus, Minus, Equal, Search, Loader2, AlertTriangle, Settings2, MoveRight, Download } from 'lucide-react'
 import { formatBytes } from '../lib/diff'
 import { entriesFromDataTransfer, fromDroppedEntries, fromInputFiles, type RelFile } from '../lib/files'
-import { ArchiveError, DEFAULT_LIMITS, isArchiveName, readArchive } from '../lib/archive'
+import { ARCHIVE_EXTENSIONS, ArchiveError, DEFAULT_LIMITS, isArchiveName, readArchive } from '../lib/archive'
 import { compareFolders, readText, scanFiles, TEXT_LIMIT, type CompareMode, type CompareResult, type FileStatus, type FolderEntry } from '../lib/folder'
 
 const STATUS_META: Record<FileStatus, { label: string; icon: typeof Equal; cls: string }> = {
@@ -228,8 +228,8 @@ export default function FolderCompare({ onOpenFile }: { onOpenFile: (path: strin
     <div className="flex min-h-0 flex-1 flex-col gap-4 p-4">
       <input ref={leftInput} type="file" hidden multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(e) => e.target.files && void load('left', fromInputFiles(e.target.files))} />
       <input ref={rightInput} type="file" hidden multiple {...({ webkitdirectory: '', directory: '' } as Record<string, string>)} onChange={(e) => e.target.files && void load('right', fromInputFiles(e.target.files))} />
-      <input ref={leftArchiveInput} type="file" hidden accept=".zip,.jar,.war,.ear,.tar,.tar.gz,.tgz" onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('left', f); e.target.value = '' }} />
-      <input ref={rightArchiveInput} type="file" hidden accept=".zip,.jar,.war,.ear,.tar,.tar.gz,.tgz" onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('right', f); e.target.value = '' }} />
+      <input ref={leftArchiveInput} type="file" hidden accept={ARCHIVE_EXTENSIONS.join(',')} onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('left', f); e.target.value = '' }} />
+      <input ref={rightArchiveInput} type="file" hidden accept={ARCHIVE_EXTENSIONS.join(',')} onChange={(e) => { const f = e.target.files?.[0]; if (f) void loadArchive('right', f); e.target.value = '' }} />
       <div className="grid gap-4 md:grid-cols-2">
         {dropZone('left', 'Left folder', leftMap)}
         {dropZone('right', 'Right folder', rightMap)}

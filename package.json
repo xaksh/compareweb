@@ -4,7 +4,9 @@
   "type": "module",
   "description": "In-browser diff, merge and folder compare",
   "scripts": {
+    "predev": "node scripts/copy-libarchive.mjs",
     "dev": "vite",
+    "prebuild": "node scripts/copy-libarchive.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
     "test": "vitest run",
@@ -14,10 +16,13 @@
   },
   "dependencies": {
     "diff": "^9.0.0",
+    "fzstd": "0.1.1",
     "highlight.js": "^11.13.0",
+    "libarchive.js": "2.0.2",
     "lucide-react": "^1.96.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "xz-decompress": "0.2.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.5",

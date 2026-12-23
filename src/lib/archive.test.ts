@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { ArchiveError, DEFAULT_LIMITS, isArchiveName, readArchive, safeArchivePath } from './archive'
+import { currentOpener, repairName, setLibarchiveOpener, type LibarchiveOpener, type LibarchiveReader } from './libarchive'
 
 /** Raw single-entry ZIP whose headers may lie about sizes (what an attacker can do). */
 function rawZip(name: string, method: 0 | 8, data: Uint8Array, declaredSize: number): Uint8Array {
@@ -443,11 +444,11 @@ describe('archives part 2', () => {
     const deb = makeAr([
       { name: 'debian-binary', data: new TextEncoder().encode('2.0\n') },
       { name: 'control.tar.gz', data: control },
-      { name: 'data.tar.xz', data: new TextEncoder().encode('not xz') },
+      { name: 'data.tar.lzma', data: new TextEncoder().encode('not lzma') },
     ])
     const result = await readArchive(toFile(deb, 'pkg.deb'))
     expect(result.files.map((f) => f.path).sort()).toEqual(['control/control', 'debian-binary'])
-    expect(result.skipped).toEqual([{ path: 'data.tar.xz', reason: 'unsupported compression (xz)' }])
+    expect(result.skipped).toEqual([{ path: 'data.tar.lzma', reason: 'unsupported compression (lzma)' }])
   })
 
   it('rejects a file that is not a deb', async () => {
@@ -534,8 +535,16 @@ describe('isArchiveName', () => {
     expect(isArchiveName('a.TAR.GZ')).toBe(true)
     expect(isArchiveName('a.tgz')).toBe(true)
     expect(isArchiveName('a.gz')).toBe(true)
+    expect(isArchiveName('a.tar.xz')).toBe(true)
+    expect(isArchiveName('a.txz')).toBe(true)
+    expect(isArchiveName('a.tar.zst')).toBe(true)
+    expect(isArchiveName('a.tbz2')).toBe(true)
+    expect(isArchiveName('a.xz')).toBe(true)
+    expect(isArchiveName('a.zst')).toBe(true)
+    expect(isArchiveName('a.bz2')).toBe(true)
+    expect(isArchiveName('a.7z')).toBe(true)
+    expect(isArchiveName('a.rar')).toBe(true)
     expect(isArchiveName('a.zipx')).toBe(false)
-    expect(isArchiveName('a.7z')).toBe(false)
     expect(isArchiveName('archive')).toBe(false)
   })
 })
@@ -550,6 +559,128 @@ describe('review fixes (part 2)', () => {
 
   it('allows archives with more than 20,000 entries by default', () => {
     expect(DEFAULT_LIMITS.maxEntries).toBeGreaterThanOrEqual(100000)
+  })
+})
+
+describe('archives part 3: xz, zstd, bzip2, 7z, RAR', () => {
+  // Node's fs is loaded dynamically so the browser tsconfig needs no Node type definitions.
+  const nodeFs = import('node:fs' as string) as Promise<{ readFileSync(path: URL): Uint8Array }>
+  const fixture = async (name: string) =>
+    new File([(await nodeFs).readFileSync(new URL(`./__fixtures__/${name}`, import.meta.url)) as BlobPart], name)
+
+  beforeAll(async () => {
+    setLibarchiveOpener(async (file) => {
+      const mod = (await import('libarchive.js/dist/libarchive-node.mjs' as string)) as {
+        Archive: { open(f: File): Promise<unknown> }
+      }
+      return (await mod.Archive.open(file)) as LibarchiveReader
+    })
+  })
+
+  it('reads tar.xz, tar.zst and tar.bz2', async () => {
+    for (const name of ['tree.tar.xz', 'tree.tar.zst', 'tree.tar.bz2']) {
+      const result = await readArchive(await fixture(name))
+      expect(result.root).toBe('pkg-1.0')
+      expect(result.files.map((f) => f.path).sort()).toEqual(['README.txt', 'src/main.c', 'src/日本.txt'])
+      expect(await result.files.find((f) => f.path === 'src/日本.txt')!.file.text()).toBe('unicode\n')
+    }
+  })
+
+  it('opens standalone xz, zst and bz2 files', async () => {
+    for (const name of ['note.txt.xz', 'note.txt.zst', 'note.txt.bz2']) {
+      const result = await readArchive(await fixture(name))
+      expect(result.files.map((f) => f.path)).toEqual(['note.txt'])
+      expect(await result.files[0]!.file.text()).toBe('note line\n')
+    }
+  })
+
+  it('stops xz, zstd and bzip2 bombs at the size limit', async () => {
+    for (const name of ['zeros-50mb.xz', 'zeros-50mb.zst', 'zeros-50mb.bz2']) {
+      await expect(readArchive(await fixture(name), { ...DEFAULT_LIMITS, maxFileBytes: 1024 * 1024 }))
+        .rejects.toThrow('Archive is too large to open safely')
+    }
+  })
+
+  it('reads deb packages compressed with xz and zstd', async () => {
+    for (const name of ['tool-xz.deb', 'tool-zst.deb']) {
+      const result = await readArchive(await fixture(name))
+      expect(result.files.map((f) => f.path).sort()).toEqual(['control/control', 'data/usr/bin/tool', 'debian-binary'])
+    }
+  })
+
+  it('reads 7z archives', async () => {
+    const result = await readArchive(await fixture('tree.7z'), DEFAULT_LIMITS, {})
+    expect(result.root).toBe('pkg-1.0')
+    const paths = result.files.map((f) => f.path)
+    expect(paths).toContain('README.txt')
+    expect(paths).toContain('src/main.c')
+    expect(paths).toContain('src/日本.txt')
+    expect(await result.files.find((f) => f.path === 'README.txt')!.file.text()).toBe('hello\n')
+    expect(await result.files.find((f) => f.path === 'src/main.c')!.file.text()).toBe('int main(){return 0;}\n')
+  }, 30000)
+
+  it('reads RAR 5 and RAR 4 archives', async () => {
+    for (const name of ['tree.rar', 'tree-rar4.rar']) {
+      const result = await readArchive(await fixture(name))
+      const paths = result.files.map((f) => f.path)
+      expect(paths).toContain('README.txt')
+      expect(paths).toContain('src/main.c')
+      expect(await result.files.find((f) => f.path === 'README.txt')!.file.text()).toBe('hello\n')
+      expect(await result.files.find((f) => f.path === 'src/main.c')!.file.text()).toBe('int main(){return 0;}\n')
+      // Known libarchive.js limitation: its RAR reader cannot convert non-Latin names in WebAssembly
+      // (no iconv), so 'src/日本.txt' arrives with a placeholder name. The file and contents still arrive.
+      const other = result.files.find((f) => f.path.startsWith('src/') && f.path !== 'src/main.c')
+      expect(other && (await other.file.text())).toBe('unicode\n')
+    }
+  }, 30000)
+
+  it('rejects encrypted 7z archives', async () => {
+    await expect(readArchive(await fixture('encrypted.7z'))).rejects.toThrow('Encrypted archives are not supported')
+  }, 30000)
+
+  it('stops a 7z bomb before extracting', async () => {
+    await expect(readArchive(await fixture('zeros-50mb.7z'), { ...DEFAULT_LIMITS, maxTotalBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+  }, 30000)
+
+  it('repairName fixes UTF-8 names decoded as Latin-1', () => {
+    expect(repairName('pkg/æ\u0097¥æ\u009c¬.txt')).toBe('pkg/日本.txt')
+    expect(repairName('plain.txt')).toBe('plain.txt')
+    expect(repairName('café')).toBe('café')
+  })
+})
+
+describe('libarchive pre-checks (review)', () => {
+  const fake = (sizes: number[]) => {
+    const calls = { extract: 0, close: 0 }
+    const reader: LibarchiveReader = {
+      hasEncryptedData: async () => false,
+      getFilesArray: async () => sizes.map((size, i) => ({ path: 'd/', file: { name: `f${i}.bin`, size } })),
+      extractFiles: async () => { calls.extract++ },
+      close: async () => { calls.close++ },
+    }
+    return { reader, calls }
+  }
+  afterAll(() => setLibarchiveOpener(realOpener!))
+  let realOpener: LibarchiveOpener | undefined
+
+  it('refuses a 7z whose declared sizes exceed the budget before extracting', async () => {
+    const { reader, calls } = fake([600 * 1024, 600 * 1024])
+    realOpener ??= currentOpener()
+    setLibarchiveOpener(async () => reader)
+    await expect(readArchive(new File(['x'], 'big.7z'), { ...DEFAULT_LIMITS, maxTotalBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+    expect(calls.extract).toBe(0)
+    expect(calls.close).toBe(1)
+  })
+
+  it('refuses a 7z with one file over the per-file limit before extracting', async () => {
+    const { reader, calls } = fake([10, 5 * 1024 * 1024])
+    realOpener ??= currentOpener()
+    setLibarchiveOpener(async () => reader)
+    await expect(readArchive(new File(['x'], 'one-big.7z'), { ...DEFAULT_LIMITS, maxFileBytes: 1024 * 1024 }))
+      .rejects.toThrow('Archive is too large to open safely')
+    expect(calls.extract).toBe(0)
   })
 })
 
